@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -9,12 +10,14 @@ from unittest.mock import patch
 from PySide6.QtWidgets import QMessageBox
 
 from bilibili_drops_miner.gui_parts.browser_actions import BrowserActions
+import bilibili_drops_miner.gui_parts.browser_sniffer as browser_sniffer
 from bilibili_drops_miner.gui_parts.browser_sniffer import (
     classify_sniff_payload,
     collect_task_groups_from_tabs,
     configure_chromium_audio,
     is_sniff_finished,
     normalize_tab_task_groups,
+    resolve_windows_webdriver,
     select_login_cookies,
     task_ids_from_performance_logs,
 )
@@ -24,6 +27,7 @@ from bilibili_drops_miner.gui_parts.browser_utils import (
     extract_room_id_from_live_url,
 )
 from bilibili_drops_miner.gui_parts.extension_builder import (
+    build_chrome_network_injector_js,
     build_page_reporter_js,
     write_chrome_extension,
     write_edge_extension,
@@ -145,6 +149,18 @@ class BrowserUtilsTest(unittest.TestCase):
 
 
 class ExtensionBuilderTest(unittest.TestCase):
+    def test_chrome_network_hook_is_loaded_at_document_start(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            write_chrome_extension(
+                temp_dir, port=1234, url_keyword="/x/task/totalv2",
+                need_net=True, need_cookie=False, need_page=False,
+            )
+            manifest = json.loads(Path(temp_dir, "manifest.json").read_text())
+            hook = manifest["content_scripts"][0]
+            self.assertEqual(hook["run_at"], "document_start")
+            self.assertEqual(hook["world"], "MAIN")
+            self.assertIn("totalv2", Path(temp_dir, "inject.js").read_text())
+
     def test_page_reporter_contains_expected_payload_marker(self) -> None:
         script = build_page_reporter_js(54321)
 
@@ -204,6 +220,86 @@ class ExtensionBuilderTest(unittest.TestCase):
 
 
 class BrowserSnifferTest(unittest.TestCase):
+    def test_windows_webdriver_manager_does_not_inherit_gui_stdin(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            manager = Path(temp_dir) / "selenium-manager.exe"
+            driver = Path(temp_dir) / "msedgedriver.exe"
+            manager.touch()
+            driver.touch()
+            payload = json.dumps(
+                {
+                    "logs": [],
+                    "result": {
+                        "code": 0,
+                        "message": "",
+                        "driver_path": str(driver),
+                        "browser_path": r"C:\Program Files\Microsoft\Edge\msedge.exe",
+                    },
+                }
+            ).encode()
+            completed = subprocess.CompletedProcess([], 0, payload, b"")
+
+            with patch(
+                "selenium.webdriver.common.selenium_manager.SeleniumManager._get_binary",
+                return_value=manager,
+            ), patch.object(
+                browser_sniffer.subprocess,
+                "run",
+                return_value=completed,
+            ) as run:
+                resolved = resolve_windows_webdriver(
+                    "edge",
+                    r"C:\Program Files\Microsoft\Edge\msedge.exe",
+                )
+
+        self.assertEqual(resolved, str(driver))
+        self.assertEqual(run.call_args.kwargs["stdin"], subprocess.DEVNULL)
+        self.assertTrue(run.call_args.kwargs["capture_output"])
+        self.assertEqual(run.call_args.kwargs["timeout"], 10)
+        self.assertIn("--offline", run.call_args.args[0])
+        self.assertIn("--avoid-browser-download", run.call_args.args[0])
+
+    def test_windows_webdriver_manager_bounds_online_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            manager = Path(temp_dir) / "selenium-manager.exe"
+            driver = Path(temp_dir) / "chromedriver.exe"
+            manager.touch()
+            driver.touch()
+            missing = subprocess.CompletedProcess(
+                [],
+                0,
+                json.dumps({"logs": [], "result": {"driver_path": ""}}).encode(),
+                b"",
+            )
+            found = subprocess.CompletedProcess(
+                [],
+                0,
+                json.dumps(
+                    {"logs": [], "result": {"driver_path": str(driver)}}
+                ).encode(),
+                b"",
+            )
+
+            with patch(
+                "selenium.webdriver.common.selenium_manager.SeleniumManager._get_binary",
+                return_value=manager,
+            ), patch.object(
+                browser_sniffer.subprocess,
+                "run",
+                side_effect=[missing, found],
+            ) as run:
+                resolved = resolve_windows_webdriver(
+                    "chrome",
+                    r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+                )
+
+        self.assertEqual(resolved, str(driver))
+        self.assertEqual(run.call_count, 2)
+        online_call = run.call_args_list[1]
+        self.assertEqual(online_call.kwargs["timeout"], 30)
+        self.assertNotIn("--offline", online_call.args[0])
+        self.assertIn("--timeout", online_call.args[0])
+
     def test_configure_chromium_audio_only_mutes_when_requested(self) -> None:
         class FakeOptions:
             def __init__(self) -> None:
@@ -355,6 +451,35 @@ class BrowserSnifferTest(unittest.TestCase):
 
 
 class BrowserActionsTest(unittest.TestCase):
+    class _ChromeSyncState:
+        def __init__(self) -> None:
+            self.request = ""
+            self.result = None
+            self.request_id = "a" * 32
+            self.cookie = ""
+
+        def begin_chrome_cookie_sync(self) -> str:
+            self.request = self.request_id
+            self.result = None
+            return self.request_id
+
+        def chrome_cookie_sync_request(self) -> str:
+            return self.request
+
+        def chrome_cookie_sync_result(self):
+            return self.result
+
+        def clear_chrome_cookie_sync(self, request_id: str | None = None) -> None:
+            if request_id is None or request_id == self.request:
+                self.request = ""
+                self.result = None
+
+        def saved_cookie(self) -> str:
+            return self.cookie
+
+        def sync(self) -> None:
+            pass
+
     def _build_actions(self) -> tuple[BrowserActions, dict[str, list]]:
         events: dict[str, list] = {
             "warnings": [],
@@ -375,6 +500,7 @@ class BrowserActionsTest(unittest.TestCase):
             set_room_id=events["rooms"].append,
             set_cookie=events["cookies"].append,
             set_task_ids=events["task_ids"].append,
+            gui_state=self._ChromeSyncState(),
         )
         return actions, events
 
@@ -436,6 +562,23 @@ class BrowserActionsTest(unittest.TestCase):
             actions.browser_sniff(None, "hint")
 
         self.assertEqual(events["errors"], [("错误", "浏览器启动失败")])
+
+    def test_browser_sniff_rejects_duplicate_background_task(self) -> None:
+        actions, events = self._build_actions()
+
+        class ActiveThread:
+            @staticmethod
+            def is_alive() -> bool:
+                return True
+
+        actions._browser_sniff_thread = ActiveThread()
+        with patch(
+            "bilibili_drops_miner.gui_parts.browser_actions.start_browser_sniff"
+        ) as start:
+            actions.browser_sniff(None, "hint", browser_preference="chrome")
+
+        start.assert_not_called()
+        self.assertEqual(events["warnings"][0][0], "浏览器正在启动")
 
     def test_auto_fetch_task_ids_handles_network_payload(self) -> None:
         actions, events = self._build_actions()
@@ -528,18 +671,16 @@ class BrowserActionsTest(unittest.TestCase):
 
         self.assertEqual(events["cookies"], ["SESSDATA=sess; DedeUserID=1"])
 
-    def test_auto_fetch_cookie_uses_installed_current_chrome_extension(self) -> None:
+    def test_auto_fetch_cookie_starts_correlated_current_chrome_sync(self) -> None:
         actions, _events = self._build_actions()
 
         with patch(
             "bilibili_drops_miner.gui_parts.browser_actions.chrome_companion_is_available",
             return_value=True,
         ), patch(
-            "bilibili_drops_miner.gui_parts.browser_actions.chrome_extension_is_installed",
-            return_value=True,
-        ), patch(
-            "bilibili_drops_miner.gui_parts.browser_actions.register_native_messaging_host"
-        ) as register_host, patch(
+            "bilibili_drops_miner.gui_parts.browser_actions.ensure_native_messaging_host_registered",
+            return_value=Path("host.json"),
+        ) as ensure_host, patch(
             "bilibili_drops_miner.gui_parts.browser_actions.open_cookie_sync_page"
         ) as open_sync, patch.object(
             BrowserActions,
@@ -547,9 +688,99 @@ class BrowserActionsTest(unittest.TestCase):
         ) as temporary_browser:
             actions.auto_fetch_cookie()
 
-        register_host.assert_called_once_with()
-        open_sync.assert_called_once_with()
+        ensure_host.assert_called_once_with()
+        open_sync.assert_called_once_with("a" * 32)
         temporary_browser.assert_not_called()
+        self.assertEqual(actions._chrome_sync_request_id, "a" * 32)
+
+    def test_fetch_cookie_from_browser_applies_successful_extension_result(
+        self,
+    ) -> None:
+        actions, events = self._build_actions()
+
+        with patch(
+            "bilibili_drops_miner.gui_parts.browser_actions.chrome_companion_is_available",
+            return_value=True,
+        ), patch(
+            "bilibili_drops_miner.gui_parts.browser_actions.ensure_native_messaging_host_registered",
+            return_value=Path("host.json"),
+        ) as ensure_host, patch(
+            "bilibili_drops_miner.gui_parts.browser_actions.open_cookie_sync_page"
+        ) as open_sync:
+            actions.fetch_cookie_from_browser()
+
+        ensure_host.assert_called_once_with()
+        open_sync.assert_called_once_with("a" * 32)
+        self.assertEqual(events["warnings"], [])
+
+        actions._gui_state.cookie = "SESSDATA=sess; DedeUserID=1"
+        actions._gui_state.result = {
+            "request_id": "a" * 32,
+            "status": "success",
+            "message": "done",
+            "saved_count": 2,
+        }
+        actions._poll_chrome_cookie_sync()
+        self.assertEqual(events["cookies"], ["SESSDATA=sess; DedeUserID=1"])
+        self.assertIsNone(actions._chrome_sync_request_id)
+
+    def test_fetch_cookie_from_browser_does_not_silently_fallback(self) -> None:
+        actions, events = self._build_actions()
+
+        with patch(
+            "bilibili_drops_miner.gui_parts.browser_actions.chrome_companion_is_available",
+            return_value=False,
+        ), patch.object(
+            BrowserActions,
+            "_auto_fetch_cookie_with_temporary_browser",
+        ) as temporary_browser:
+            actions.fetch_cookie_from_browser()
+
+        temporary_browser.assert_not_called()
+        self.assertEqual(len(events["errors"]), 1)
+
+    def test_fetch_cookie_from_browser_reports_logged_out_profile(self) -> None:
+        actions, events = self._build_actions()
+
+        with patch(
+            "bilibili_drops_miner.gui_parts.browser_actions.chrome_companion_is_available",
+            return_value=True,
+        ), patch(
+            "bilibili_drops_miner.gui_parts.browser_actions.ensure_native_messaging_host_registered",
+            return_value=Path("host.json"),
+        ), patch(
+            "bilibili_drops_miner.gui_parts.browser_actions.open_cookie_sync_page"
+        ):
+            actions.fetch_cookie_from_browser()
+
+        actions._gui_state.result = {
+            "request_id": "a" * 32,
+            "status": "error",
+            "message": "当前 Chrome Profile 没有完整的 Bilibili 登录 Cookie",
+            "saved_count": 0,
+        }
+        actions._poll_chrome_cookie_sync()
+        self.assertEqual(len(events["warnings"]), 1)
+        self.assertIn("已连接", events["warnings"][0][0])
+
+    def test_fetch_cookie_from_browser_warns_after_sync_timeout(self) -> None:
+        actions, events = self._build_actions()
+
+        with patch(
+            "bilibili_drops_miner.gui_parts.browser_actions.chrome_companion_is_available",
+            return_value=True,
+        ), patch(
+            "bilibili_drops_miner.gui_parts.browser_actions.ensure_native_messaging_host_registered",
+            return_value=Path("host.json"),
+        ), patch(
+            "bilibili_drops_miner.gui_parts.browser_actions.open_cookie_sync_page"
+        ):
+            actions.fetch_cookie_from_browser()
+
+        actions._chrome_sync_deadline = 0
+        actions._poll_chrome_cookie_sync()
+        self.assertEqual(len(events["warnings"]), 1)
+        self.assertIn("本机通信组件已注册", events["warnings"][0][1])
 
 
 if __name__ == "__main__":

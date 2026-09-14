@@ -30,15 +30,15 @@ def find_browser_binary(name: str) -> str | None:
     elif sys.platform == "win32":
         if name == "edge":
             paths = [
-                r"C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe",
-                r"C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe",
+                r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+                r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
             ]
         else:
             paths = [
-                r"C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
-                r"C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe",
+                r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+                r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
                 os.path.expandvars(
-                    r"%LOCALAPPDATA%\\Google\\Chrome\Application\\chrome.exe"
+                    r"%LOCALAPPDATA%\Google\Chrome\Application\chrome.exe"
                 ),
             ]
     else:

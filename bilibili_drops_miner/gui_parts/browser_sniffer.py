@@ -3,11 +3,14 @@ from __future__ import annotations
 import json
 import logging
 import shutil
+import subprocess
+import sys
 import tempfile
 import threading
 import time
 from collections.abc import Callable, Iterable
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import parse_qs, urlparse
 
@@ -47,6 +50,91 @@ LOGIN_COOKIE_NAMES = {
 def configure_chromium_audio(options: Any, *, mute_audio: bool) -> None:
     if mute_audio:
         options.add_argument("--mute-audio")
+
+
+def resolve_windows_webdriver(
+    browser: str,
+    browser_binary: str,
+    *,
+    logger: logging.Logger | None = None,
+) -> str:
+    """Resolve a driver without inheriting an invalid GUI stdin handle.
+
+    Selenium Manager normally checks the network before consulting its cache.
+    On restricted networks that can leave the GUI apparently idle for several
+    minutes.  Try its local cache first, then make one bounded online attempt.
+    """
+    from selenium.webdriver.common.selenium_manager import SeleniumManager
+
+    log = logger or logging.getLogger(__name__)
+    base_command = [
+        str(SeleniumManager._get_binary()),
+        "--browser",
+        browser,
+        "--browser-path",
+        browser_binary,
+        "--avoid-browser-download",
+        "--language-binding",
+        "python",
+        "--output",
+        "json",
+    ]
+    attempts = (
+        ("本机缓存", ["--offline"], 10),
+        ("联网匹配", ["--timeout", "15"], 30),
+    )
+    errors: list[str] = []
+    for label, extra_arguments, process_timeout in attempts:
+        command = [*base_command, *extra_arguments]
+        try:
+            completed = subprocess.run(
+                command,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                timeout=process_timeout,
+            )
+        except subprocess.TimeoutExpired:
+            errors.append(f"{label}超时（{process_timeout} 秒）")
+            log.warning("Selenium Manager %s超时", label)
+            continue
+
+        stdout = completed.stdout.decode("utf-8", errors="replace").strip()
+        stderr = completed.stderr.decode("utf-8", errors="replace").strip()
+        try:
+            payload = json.loads(stdout) if stdout else {}
+        except ValueError:
+            errors.append(f"{label}返回无效结果：{stderr or stdout or '无输出'}")
+            continue
+
+        for item in payload.get("logs", []):
+            if not isinstance(item, dict):
+                continue
+            message = str(item.get("message") or "").strip()
+            if not message:
+                continue
+            if item.get("level") == "WARN":
+                log.warning("Selenium Manager: %s", message)
+            else:
+                log.debug("Selenium Manager: %s", message)
+
+        result = payload.get("result")
+        if not isinstance(result, dict):
+            result = {}
+        if completed.returncode:
+            message = str(result.get("message") or stderr or stdout or "未知错误")
+            errors.append(f"{label}失败：{message}")
+            continue
+
+        driver_path = Path(str(result.get("driver_path") or ""))
+        if driver_path.is_file():
+            log.info("已从%s找到 %s Driver", label, browser_label(browser))
+            return str(driver_path)
+        errors.append(f"{label}没有找到可用 Driver")
+
+    raise RuntimeError(
+        f"无法准备 {browser_label(browser)} Driver：" + "；".join(errors)
+    )
 
 
 def normalize_tab_task_groups(payload: Any) -> list[dict[str, object]]:
@@ -304,7 +392,7 @@ def start_browser_sniff(
 
             ext_dir = tempfile.mkdtemp(prefix="bili_sniff_")
 
-            last_exc = None
+            browser_errors: list[str] = []
             for browser in browser_try_order(browser_preference):
                 if not find_browser(browser):
                     logger.info("未检测到 %s，跳过", browser)
@@ -328,7 +416,22 @@ def start_browser_sniff(
                         if browser_binary:
                             opts.binary_location = browser_binary
                         opts.add_argument(f"--load-extension={ext_dir}")
-                        driver = webdriver.Edge(options=opts)
+                        if sys.platform == "win32" and browser_binary:
+                            from selenium.webdriver.edge.service import (
+                                Service as EdgeService,
+                            )
+
+                            driver_path = resolve_windows_webdriver(
+                                "edge",
+                                browser_binary,
+                                logger=logger,
+                            )
+                            driver = webdriver.Edge(
+                                options=opts,
+                                service=EdgeService(executable_path=driver_path),
+                            )
+                        else:
+                            driver = webdriver.Edge(options=opts)
                         browser_type = "edge"
                     else:
                         write_chrome_extension(
@@ -350,24 +453,42 @@ def start_browser_sniff(
                         opts.enable_bidi = True
                         opts.enable_webextensions = True
                         opts.add_argument("--remote-allow-origins=*")
-                        driver = webdriver.Chrome(options=opts)
+                        # Chrome 136+ accepts unpacked extensions when unsafe
+                        # extension debugging is enabled.  Loading it on the
+                        # command line avoids the BiDi webExtension.install
+                        # call, which can leave Chrome on about:blank while it
+                        # waits for a response on some Chrome 152 builds.
+                        opts.add_argument(f"--load-extension={ext_dir}")
+                        if sys.platform == "win32" and browser_binary:
+                            from selenium.webdriver.chrome.service import (
+                                Service as ChromeService,
+                            )
+
+                            driver_path = resolve_windows_webdriver(
+                                "chrome",
+                                browser_binary,
+                                logger=logger,
+                            )
+                            driver = webdriver.Chrome(
+                                options=opts,
+                                service=ChromeService(executable_path=driver_path),
+                            )
+                        else:
+                            driver = webdriver.Chrome(options=opts)
                         browser_type = "chrome"
-                        try:
-                            driver.webextension.install(path=ext_dir)
-                        except Exception as exc:
-                            logger.error("安裝 extension 失败: %s", exc)
 
                     break
                 except Exception as exc:
-                    last_exc = exc
+                    browser_errors.append(f"{browser_label(browser)}: {exc}")
                     driver = None
                     browser_type = None
                     logger.warning("浏览器 %s 启动失败: %s", browser, exc)
 
             if driver is None:
+                details = "\n".join(browser_errors) or "未检测到可尝试的浏览器"
                 raise RuntimeError(
-                    "未找到可用浏览器（Edge/Chrome），请确认已安装并配置好 WebDriver。"
-                    f"\n最后错误: {last_exc}"
+                    "未找到可用浏览器（Edge/Chrome）。程序已尝试自动匹配 WebDriver。"
+                    f"\n{details}"
                 )
 
             driver.get(initial_url)

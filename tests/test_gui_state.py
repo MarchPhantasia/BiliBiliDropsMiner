@@ -7,6 +7,8 @@ from pathlib import Path
 from PySide6.QtCore import QByteArray, QSettings
 
 from bilibili_drops_miner.gui_parts.gui_state import (
+    CHROME_SYNC_REQUEST_KEY,
+    CHROME_SYNC_RESULT_KEY,
     COOKIE_IMPORT_REVISION_KEY,
     LAST_CONFIG_PATH_KEY,
     SAVED_COOKIE_KEY,
@@ -88,6 +90,39 @@ class GuiStateStoreTests(unittest.TestCase):
             self.assertEqual(revision, "revision-1")
             self.assertEqual(state.cookie_import_revision(), "revision-1")
             self.assertIn(COOKIE_IMPORT_REVISION_KEY, settings.allKeys())
+
+    def test_chrome_cookie_sync_result_round_trip(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            settings = QSettings(
+                str(Path(temp_dir) / "gui.ini"),
+                QSettings.IniFormat,
+            )
+            state = GuiStateStore(settings)
+
+            request_id = state.begin_chrome_cookie_sync()
+            self.assertEqual(state.chrome_cookie_sync_request(), request_id)
+            self.assertIsNone(state.chrome_cookie_sync_result())
+            state.set_chrome_cookie_sync_result(
+                request_id,
+                status="success",
+                message="done",
+                saved_count=3,
+            )
+            self.assertEqual(
+                state.chrome_cookie_sync_result(),
+                {
+                    "request_id": request_id,
+                    "status": "success",
+                    "message": "done",
+                    "saved_count": 3,
+                },
+            )
+            self.assertIn(CHROME_SYNC_REQUEST_KEY, settings.allKeys())
+            self.assertIn(CHROME_SYNC_RESULT_KEY, settings.allKeys())
+
+            state.clear_chrome_cookie_sync(request_id)
+            self.assertEqual(state.chrome_cookie_sync_request(), "")
+            self.assertIsNone(state.chrome_cookie_sync_result())
 
     def test_only_expected_gui_state_keys_are_written(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:

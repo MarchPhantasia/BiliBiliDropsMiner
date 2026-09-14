@@ -4,6 +4,9 @@ build/
 dist/
 dist-nuitka/
 dist-nuitka-apprise/
+.nuitka-cache/
+*.build/
+*.dist/
 nuitka-crash-report.xml
 *.spec
 .venv/
@@ -13,3 +16,4 @@ nuitka-crash-report.xml
 config.json
 AGENTS.md
 .DS_Store
+.pet-runs/

@@ -22,33 +22,21 @@ async function readBilibiliCookies() {
     .map(({name, value}) => ({name, value}));
 }
 
-function sendToNativeHost(cookies) {
-  return new Promise((resolve, reject) => {
-    chrome.runtime.sendNativeMessage(
-      NATIVE_HOST,
-      {type: 'save_bilibili_cookies', cookies},
-      (response) => {
-        if (chrome.runtime.lastError) {
-          reject(new Error(chrome.runtime.lastError.message));
-          return;
-        }
-        if (!response || !response.ok) {
-          reject(new Error(response?.error || 'Native host did not accept the cookie'));
-          return;
-        }
-        resolve(response);
-      },
-    );
-  });
+async function sendToNativeHost(message) {
+  const response = await chrome.runtime.sendNativeMessage(NATIVE_HOST, message);
+  if (!response || !response.ok) {
+    throw new Error(response?.error || '本机通信组件没有接受 Cookie');
+  }
+  return response;
 }
 
-async function syncCookie() {
+async function syncCookie(requestId = null) {
   try {
     const cookies = await readBilibiliCookies();
-    if (!cookies.some((cookie) => cookie.name === 'SESSDATA')) {
-      throw new Error('当前 Chrome Profile 尚未登录 Bilibili');
-    }
-    const response = await sendToNativeHost(cookies);
+    const message = requestId
+      ? {type: 'sync_bilibili_cookies', request_id: requestId, cookies}
+      : {type: 'save_bilibili_cookies', cookies};
+    const response = await sendToNativeHost(message);
     setBadge('OK', '#16803c');
     return response;
   } catch (error) {
@@ -62,8 +50,10 @@ chrome.action.onClicked.addListener(() => {
 });
 
 chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
-  if (message?.type !== 'sync_cookie') return false;
-  syncCookie()
+  if (message?.type !== 'sync_cookie' || typeof message.requestId !== 'string') {
+    return false;
+  }
+  syncCookie(message.requestId)
     .then((response) => sendResponse(response))
     .catch((error) => sendResponse({ok: false, error: error.message}));
   return true;

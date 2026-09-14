@@ -19,6 +19,9 @@ from PySide6.QtWidgets import (
 from bilibili_drops_miner.config import MinerConfig
 from bilibili_drops_miner.gui_parts.app_style import configure_qt_app
 from bilibili_drops_miner.gui_parts.browser_actions import BrowserActions
+from bilibili_drops_miner.gui_parts.chrome_companion import (
+    ensure_native_messaging_host_registered,
+)
 from bilibili_drops_miner.gui_parts.config_io import (
     GuiConfigValues,
     build_config_payload,
@@ -98,6 +101,7 @@ class MinerGUI(QMainWindow):
             set_cookie=self._apply_auto_cookie,
             set_task_ids=self._apply_auto_task_ids,
             logger=logging.getLogger(__name__),
+            gui_state=self._gui_state,
         )
         self.task_controller = TaskController(
             get_cookie=lambda: self.cookie_edit.text().strip(),
@@ -110,6 +114,7 @@ class MinerGUI(QMainWindow):
             post_ui_task=self._post_ui_task,
         )
         self._install_logging()
+        self._register_chrome_native_host()
         self._restore_window_geometry()
         self._restore_saved_cookie()
         self._restore_last_config()
@@ -163,6 +168,8 @@ class MinerGUI(QMainWindow):
                 claim_rewards=self.claim_rewards,
                 refresh_tasks=self.refresh_tasks,
                 toggle_log=self._toggle_log,
+                fetch_cookie_from_browser=self.fetch_cookie_from_browser,
+                install_browser_extension=self.install_browser_extension,
             ),
         )
         self.cookie_edit = widgets.cookie_edit
@@ -262,6 +269,21 @@ class MinerGUI(QMainWindow):
             no_color=True,
             extra_handlers=[queue_handler],
         )
+
+    def _register_chrome_native_host(self) -> None:
+        """Keep the Windows/macOS Native Messaging manifest self-healing."""
+        try:
+            manifest_path = ensure_native_messaging_host_registered()
+        except Exception:
+            logging.getLogger(__name__).exception(
+                "注册 Chrome Native Messaging host 失败"
+            )
+            return
+        if manifest_path is not None:
+            logging.getLogger(__name__).info(
+                "Chrome Native Messaging host 已注册: %s",
+                manifest_path,
+            )
 
     def _post_ui_task(self, callback, *args, **kwargs) -> None:
         """Thread-safe dispatch onto the GUI thread. Drop-in replacement for the
@@ -552,6 +574,12 @@ class MinerGUI(QMainWindow):
 
     def auto_fetch_cookie(self) -> None:
         self.browser_actions.auto_fetch_cookie()
+
+    def fetch_cookie_from_browser(self) -> None:
+        self.browser_actions.fetch_cookie_from_browser()
+
+    def install_browser_extension(self) -> None:
+        self.browser_actions.install_browser_extension()
 
     def _schedule_task_refresh(self) -> None:
         if (

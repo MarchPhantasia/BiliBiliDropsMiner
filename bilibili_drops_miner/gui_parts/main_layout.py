@@ -39,6 +39,8 @@ class MainWindowCallbacks:
     claim_rewards: Callable[..., None]
     refresh_tasks: Callable[..., None]
     toggle_log: Callable[..., None]
+    fetch_cookie_from_browser: Callable[..., None] | None = None
+    install_browser_extension: Callable[..., None] | None = None
 
 
 @dataclass(slots=True)
@@ -97,13 +99,23 @@ def build_main_window_layout(
     form_layout.setHorizontalSpacing(10)
     form_layout.setVerticalSpacing(6)
     form_layout.setColumnMinimumWidth(0, 72)
+    form_layout.setColumnMinimumWidth(2, 136)
+    form_layout.setColumnMinimumWidth(3, 120)
     form_layout.setColumnStretch(1, 1)
+    cookie_fetch = callbacks.fetch_cookie_from_browser or callbacks.auto_fetch_cookie
     _add_labeled_row(
         form_layout,
         0,
         "Cookie",
         cookie_edit,
-        ("自动获取", "secondary", callbacks.auto_fetch_cookie),
+        ("从浏览器获取 Cookie", "secondary", cookie_fetch),
+        (
+            "安装 Chrome 插件",
+            "ghost",
+            callbacks.install_browser_extension,
+        )
+        if callbacks.install_browser_extension is not None
+        else None,
     )
     _add_labeled_row(
         form_layout,
@@ -294,13 +306,19 @@ def _add_labeled_row(
     label: str,
     editor: QLineEdit,
     extra_button: tuple[str, str, Callable[..., None]] | None = None,
+    additional_button: tuple[str, str, Callable[..., None]] | None = None,
 ) -> None:
     lab = _make_field_label(label, editor)
     layout.addWidget(lab, row, 0)
     editor.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
     layout.addWidget(editor, row, 1)
-    if extra_button is not None:
-        text, color, slot = extra_button
+    for column, button_spec in enumerate(
+        (extra_button, additional_button),
+        start=2,
+    ):
+        if button_spec is None:
+            continue
+        text, color, slot = button_spec
         button = _make_button(text, color, slot)
         button.setMinimumWidth(100)
-        layout.addWidget(button, row, 2)
+        layout.addWidget(button, row, column)

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 import shutil
 import subprocess
 import sys
@@ -9,6 +10,8 @@ from typing import Iterable
 
 
 OUTPUT_DIR = Path("dist-nuitka")
+CACHE_DIR = Path(".nuitka-cache")
+BUILD_JOBS = 1
 ICON_PATH = Path("img/app.icns" if sys.platform == "darwin" else "img/app.ico")
 
 UNUSED_OPTIONAL_EXCLUDES = [
@@ -34,18 +37,43 @@ def extend_nofollow_args(cmd: list[str], modules: Iterable[str]) -> None:
         cmd.append(f"--nofollow-import-to={module}")
 
 
+def clean_build_artifacts() -> None:
+    """Remove generated Nuitka output and caches from this checkout."""
+    for path in (OUTPUT_DIR, CACHE_DIR):
+        if path.is_dir():
+            shutil.rmtree(path)
+        elif path.exists():
+            path.unlink()
+    for pattern in ("*.build", "*.dist"):
+        for path in Path(".").glob(pattern):
+            if path.is_dir():
+                shutil.rmtree(path)
+            else:
+                path.unlink()
+
+
 def build(
     entry: str,
     output_name: str,
     *,
     windowed: bool = False,
+    clean: bool = False,
 ) -> None:
+    if clean:
+        clean_build_artifacts()
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
     cmd = [
         sys.executable,
         "-m",
         "nuitka",
         "--standalone",
         "--assume-yes-for-downloads",
+        "--remove-output",
+        # SCons otherwise defaults to the machine's CPU count and can launch
+        # many memory-heavy GCC cc1.exe workers at once on Windows. Nuitka's
+        # low-memory mode also avoids compiler options that trade RAM for speed.
+        "--low-memory",
+        f"--jobs={BUILD_JOBS}",
         f"--output-dir={OUTPUT_DIR}",
         f"--output-filename={output_name}{'.exe' if sys.platform == 'win32' else ''}",
     ]
@@ -53,8 +81,25 @@ def build(
     if ICON_PATH.exists() and sys.platform == "win32":
         cmd.append(f"--windows-icon-from-ico={ICON_PATH}")
 
+    if sys.platform == "win32":
+        # Keep Windows builds reproducible with the locally installed MSYS2 GCC.
+        cmd.extend(
+            [
+                "--experimental=force-dependencies-pefile",
+                "--experimental=force-accept-windows-gcc",
+                "--mingw64",
+                "--lto=no",
+            ]
+        )
+
     if windowed:
-        cmd.extend(["--enable-plugin=pyside6", "--include-package=selenium"])
+        cmd.extend(
+            [
+                "--enable-plugin=pyside6",
+                "--include-package=selenium",
+                "--include-data-dir=chrome_extension=chrome_extension",
+            ]
+        )
         if sys.platform == "darwin":
             cmd.extend(
                 [
@@ -66,7 +111,10 @@ def build(
             if ICON_PATH.exists():
                 cmd.append(f"--macos-app-icon={ICON_PATH}")
         elif sys.platform == "win32":
-            cmd.append("--windows-console-mode=disable")
+            # Native Messaging inherits Chrome's stdin/stdout pipes.  The
+            # attach mode keeps those handles available while still using the
+            # Windows GUI subsystem (no console window when launched normally).
+            cmd.append("--windows-console-mode=attach")
 
     extend_nofollow_args(cmd, UNUSED_OPTIONAL_EXCLUDES)
     cmd.append("--nofollow-import-to=apprise")
@@ -75,7 +123,9 @@ def build(
 
     print(f"\nBuilding {output_name} with Nuitka ...")
     print(format_cmd(cmd))
-    subprocess.check_call(cmd)
+    build_env = os.environ.copy()
+    build_env.setdefault("NUITKA_CACHE_DIR", str(CACHE_DIR.resolve()))
+    subprocess.check_call(cmd, env=build_env)
 
     if windowed and sys.platform == "darwin":
         # --macos-create-app-bundle 输出 <entry>.app 而非 <entry>.dist
@@ -101,8 +151,13 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--target",
         choices=["gui", "cli", "all"],
-        default="all",
+        default="gui",
         help="select which target to build.",
+    )
+    parser.add_argument(
+        "--clean",
+        action="store_true",
+        help="remove previous Nuitka output and caches before building.",
     )
     return parser.parse_args()
 
@@ -115,12 +170,14 @@ def main() -> None:
             "bilibili_gui.py",
             "Bilibili Drops Miner",
             windowed=True,
+            clean=args.clean,
         )
 
     if args.target in ("cli", "all"):
         build(
             "bilibili.py",
             "bilibili-drops-miner-cli",
+            clean=args.clean and args.target == "cli",
         )
 
     print("\nAll Nuitka builds complete. Output in dist-nuitka/")

@@ -5,7 +5,7 @@ import unittest
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtWidgets import QApplication, QMainWindow
+from PySide6.QtWidgets import QApplication, QMainWindow, QPushButton
 
 from bilibili_drops_miner.gui_parts.main_layout import (
     MainWindowCallbacks,
@@ -37,6 +37,8 @@ class MainLayoutTest(unittest.TestCase):
             claim_rewards=_noop,
             refresh_tasks=_noop,
             toggle_log=_noop,
+            fetch_cookie_from_browser=_noop,
+            install_browser_extension=_noop,
         )
 
         widgets = build_main_window_layout(window, callbacks)
@@ -69,6 +71,9 @@ class MainLayoutTest(unittest.TestCase):
         self.assertEqual(widgets.claim_rewards_btn.text(), "领取奖励")
         self.assertEqual(widgets.log_toggle_btn.text(), "▶ 运行日志")
         self.assertFalse(widgets.log_text.isVisible())
+        labels = {button.text() for button in window.findChildren(QPushButton)}
+        self.assertIn("从浏览器获取 Cookie", labels)
+        self.assertIn("安装 Chrome 插件", labels)
 
         window.close()
 

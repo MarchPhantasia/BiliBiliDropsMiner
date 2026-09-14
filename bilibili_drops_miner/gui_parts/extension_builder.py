@@ -34,6 +34,28 @@ def build_page_reporter_js(port: int) -> str:
     )
 
 
+def build_chrome_network_injector_js(url_keyword: str | None) -> str:
+    """Hook page requests before Bilibili starts its application scripts."""
+    keyword = json.dumps(url_keyword or "", ensure_ascii=False)
+    return (
+        "(function(){if(window.__bili_sniff_injected__)return;"
+        "window.__bili_sniff_injected__=true;"
+        f"var kw={keyword};"
+        "var fetch0=window.fetch;window.fetch=async function(){"
+        "var r=await fetch0.apply(this,arguments);"
+        "var u=(typeof arguments[0]==='string')?arguments[0]:arguments[0].url;"
+        "if(document.visibilityState==='visible'&&u.indexOf(kw)!==-1)"
+        "try{window.postMessage({type:'__bili_sniff__',payload:{url:u,data:await r.clone().json(),page_url:location.href}},'*')}catch(e){}"
+        "return r};"
+        "var open0=XMLHttpRequest.prototype.open,send0=XMLHttpRequest.prototype.send;"
+        "XMLHttpRequest.prototype.open=function(m,u){this.__bili_url=u;return open0.apply(this,arguments)};"
+        "XMLHttpRequest.prototype.send=function(){var x=this;this.addEventListener('load',function(){"
+        "if(document.visibilityState==='visible'&&x.__bili_url&&x.__bili_url.indexOf(kw)!==-1)"
+        "try{window.postMessage({type:'__bili_sniff__',payload:{url:x.__bili_url,data:JSON.parse(x.responseText),page_url:location.href}},'*')}catch(e){}"
+        "});return send0.apply(this,arguments)};})();"
+    )
+
+
 def write_edge_extension(
     ext_dir: str,
     *,
@@ -300,6 +322,14 @@ def write_chrome_extension(
         manifest["content_scripts"].append(
             {
                 "matches": ["*://*.bilibili.com/*"],
+                "js": ["inject.js"],
+                "run_at": "document_start",
+                "world": "MAIN",
+            }
+        )
+        manifest["content_scripts"].append(
+            {
+                "matches": ["*://*.bilibili.com/*"],
                 "js": ["relay.js"],
                 "run_at": "document_start",
             }
@@ -322,6 +352,8 @@ def write_chrome_extension(
         f.write(background_js)
 
     if need_net:
+        with open(os.path.join(ext_dir, "inject.js"), "w", encoding="utf-8") as f:
+            f.write(build_chrome_network_injector_js(url_keyword))
         with open(os.path.join(ext_dir, "relay.js"), "w", encoding="utf-8") as f:
             f.write(relay_js)
 
