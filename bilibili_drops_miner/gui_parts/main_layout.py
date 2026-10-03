@@ -41,6 +41,9 @@ class MainWindowCallbacks:
     toggle_log: Callable[..., None]
     fetch_cookie_from_browser: Callable[..., None] | None = None
     install_browser_extension: Callable[..., None] | None = None
+    qr_login_cookie: Callable[..., None] | None = None
+    auto_fetch_task_ids_mode1: Callable[..., None] | None = None
+    auto_fetch_task_ids_mode2: Callable[..., None] | None = None
 
 
 @dataclass(slots=True)
@@ -60,6 +63,8 @@ class MainWindowWidgets:
     log_card: QFrame
     log_toggle_btn: QPushButton
     claim_rewards_btn: QPushButton
+    auto_claim_rewards_check: QCheckBox
+    account_status_label: QLabel
 
 
 def build_main_window_layout(
@@ -92,7 +97,7 @@ def build_main_window_layout(
     cookie_edit = _make_line_edit("必填: SESSDATA=xxx; bili_jct=xxx; DedeUserID=xxx")
     rooms_edit = _make_line_edit("必填: 直播间号，多个用逗号分隔")
     rooms_edit.setText("23612045")
-    task_ids_edit = _make_line_edit("可留空: F12 从 totalv2 请求中提取 task_ids")
+    task_ids_edit = _make_line_edit("可留空: 可用静态解析或浏览器嗅探自动获取")
     notify_urls_edit = _make_line_edit("可留空: 通知 URL，如 gotify://host/token")
 
     form_layout = QGridLayout()
@@ -124,14 +129,18 @@ def build_main_window_layout(
         rooms_edit,
         ("自动获取", "secondary", callbacks.auto_fetch_room_id),
     )
-    _add_labeled_row(
-        form_layout,
-        2,
-        "任务 ID",
-        task_ids_edit,
-        ("自动获取", "secondary", callbacks.auto_fetch_task_ids),
+    task_id_buttons = (
+        ("自动获取", "secondary", callbacks.auto_fetch_task_ids_mode1),
+        ("浏览器获取", "ghost", callbacks.auto_fetch_task_ids_mode2),
     )
+    if callbacks.auto_fetch_task_ids_mode1 is None or callbacks.auto_fetch_task_ids_mode2 is None:
+        task_id_buttons = (("自动获取", "secondary", callbacks.auto_fetch_task_ids),)
+    _add_labeled_row(form_layout, 2, "任务 ID", task_ids_edit, *task_id_buttons)
     _add_labeled_row(form_layout, 3, "通知 URL", notify_urls_edit)
+    if callbacks.qr_login_cookie is not None:
+        form_layout.addWidget(
+            _make_button("扫码登录", "secondary", callbacks.qr_login_cookie), 3, 2
+        )
     config_layout.addLayout(form_layout)
 
     threads_edit = _make_small_edit("1", minimum=1, maximum=128)
@@ -185,11 +194,19 @@ def build_main_window_layout(
     task_layout.setContentsMargins(18, 12, 18, 12)
     task_layout.setSpacing(8)
 
+    account_status_label = QLabel("账号：未填写 Cookie")
+    account_status_label.setTextFormat(Qt.PlainText)
+    account_status_label.setWordWrap(True)
+    task_layout.addWidget(account_status_label)
+
     task_header = QHBoxLayout()
     task_title = QLabel("任务进度")
     task_title.setObjectName("sectionTitle")
     task_header.addWidget(task_title)
     task_header.addStretch(1)
+    auto_claim_rewards_check = QCheckBox("自动领取")
+    auto_claim_rewards_check.setToolTip("任务达到 100% 后自动领取；失败将在后续刷新时重试")
+    task_header.addWidget(auto_claim_rewards_check)
     claim_rewards_btn = _make_button("领取奖励", "primary", callbacks.claim_rewards)
     task_header.addWidget(claim_rewards_btn)
     task_header.addWidget(
@@ -265,6 +282,8 @@ def build_main_window_layout(
         log_card=log_card,
         log_toggle_btn=log_toggle_btn,
         claim_rewards_btn=claim_rewards_btn,
+        auto_claim_rewards_check=auto_claim_rewards_check,
+        account_status_label=account_status_label,
     )
 
 

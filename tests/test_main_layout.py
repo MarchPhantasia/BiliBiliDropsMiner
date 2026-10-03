@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import unittest
+from unittest.mock import Mock
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
@@ -39,6 +40,9 @@ class MainLayoutTest(unittest.TestCase):
             toggle_log=_noop,
             fetch_cookie_from_browser=_noop,
             install_browser_extension=_noop,
+            auto_fetch_task_ids_mode1=_noop,
+            auto_fetch_task_ids_mode2=_noop,
+            qr_login_cookie=_noop,
         )
 
         widgets = build_main_window_layout(window, callbacks)
@@ -53,7 +57,7 @@ class MainLayoutTest(unittest.TestCase):
         self.assertEqual(widgets.rooms_edit.text(), "23612045")
         self.assertEqual(
             widgets.task_ids_edit.placeholderText(),
-            "可留空: F12 从 totalv2 请求中提取 task_ids",
+            "可留空: 可用静态解析或浏览器嗅探自动获取",
         )
         self.assertEqual(
             widgets.notify_urls_edit.placeholderText(),
@@ -74,7 +78,37 @@ class MainLayoutTest(unittest.TestCase):
         labels = {button.text() for button in window.findChildren(QPushButton)}
         self.assertIn("从浏览器获取 Cookie", labels)
         self.assertIn("安装 Chrome 插件", labels)
+        self.assertIn("浏览器获取", labels)
+        self.assertIn("扫码登录", labels)
+        self.assertFalse(widgets.auto_claim_rewards_check.isChecked())
+        self.assertEqual(widgets.account_status_label.text(), "账号：未填写 Cookie")
 
+        window.close()
+
+    def test_new_buttons_dispatch_to_independent_callbacks(self) -> None:
+        callbacks = MainWindowCallbacks(**{
+            name: Mock() for name in MainWindowCallbacks.__dataclass_fields__
+        })
+        window = QMainWindow()
+        build_main_window_layout(window, callbacks)
+        buttons = {button.text(): button for button in window.findChildren(QPushButton)}
+        buttons["浏览器获取"].click()
+        callbacks.auto_fetch_task_ids_mode2.assert_called_once()
+        callbacks.auto_fetch_task_ids_mode1.assert_not_called()
+        buttons["扫码登录"].click()
+        callbacks.qr_login_cookie.assert_called_once()
+        buttons["从浏览器获取 Cookie"].click()
+        callbacks.fetch_cookie_from_browser.assert_called_once()
+        buttons["安装 Chrome 插件"].click()
+        callbacks.install_browser_extension.assert_called_once()
+        # Both room and task rows have an automatic button: only the task row
+        # dispatches to the new static mode, not the compatibility browser API.
+        for button in window.findChildren(QPushButton):
+            if button.text() == "自动获取":
+                button.click()
+        callbacks.auto_fetch_room_id.assert_called_once()
+        callbacks.auto_fetch_task_ids_mode1.assert_called_once()
+        callbacks.auto_fetch_task_ids.assert_not_called()
         window.close()
 
 

@@ -142,7 +142,10 @@ def _partition_task_group_indexes(
 
 def _extract_task_ids_from_task_group(task_group: dict, seen: set[str]) -> list[str]:
     task_ids: list[str] = []
-    for task in task_group.get("tasklist") or []:
+    tasks = task_group.get("tasklist") or []
+    if not isinstance(tasks, list):
+        return []
+    for task in tasks:
         if not isinstance(task, dict):
             continue
         task_id = str(task.get("taskId") or "").strip()
@@ -153,9 +156,172 @@ def _extract_task_ids_from_task_group(task_group: dict, seen: set[str]) -> list[
     return task_ids
 
 
+def _collect_eva_component_props(node: object, state: dict[str, list]) -> None:
+    if isinstance(node, list):
+        for item in node:
+            _collect_eva_component_props(item, state)
+        return
+
+    if not isinstance(node, dict):
+        return
+
+    name = node.get("name")
+    props = node.get("props")
+    if (
+        node.get("type") == "Component"
+        and isinstance(name, str)
+        and isinstance(props, dict)
+    ):
+        state.setdefault(name, []).append(props)
+
+    children = node.get("children") or []
+    if isinstance(children, list):
+        _collect_eva_component_props(children, state)
+
+    slots = node.get("slots") or []
+    if not isinstance(slots, list):
+        return
+    for slot in slots:
+        if isinstance(slot, dict):
+            _collect_eva_component_props(slot.get("children") or [], state)
+
+
+def _find_eva_components(
+    node: object,
+    name: str,
+    *,
+    stop_at: frozenset[str] = frozenset(),
+    descend_into_matches: bool = False,
+) -> list[dict]:
+    matches: list[dict] = []
+    if isinstance(node, list):
+        for item in node:
+            matches.extend(
+                _find_eva_components(
+                    item,
+                    name,
+                    stop_at=stop_at,
+                    descend_into_matches=descend_into_matches,
+                )
+            )
+        return matches
+    if not isinstance(node, dict):
+        return matches
+
+    node_name = node.get("name")
+    if node.get("type") == "Component" and node_name == name:
+        matches.append(node)
+        if not descend_into_matches:
+            return matches
+    if node.get("type") == "Component" and node_name in stop_at:
+        return matches
+
+    children = node.get("children") or []
+    if isinstance(children, list):
+        matches.extend(
+            _find_eva_components(
+                children,
+                name,
+                stop_at=stop_at,
+                descend_into_matches=descend_into_matches,
+            )
+        )
+
+    slots = node.get("slots") or []
+    if not isinstance(slots, list):
+        return matches
+    for slot in slots:
+        if isinstance(slot, dict):
+            matches.extend(
+                _find_eva_components(
+                    slot.get("children") or [],
+                    name,
+                    stop_at=stop_at,
+                    descend_into_matches=descend_into_matches,
+                )
+            )
+    return matches
+
+
+def _task_group_label(panel: dict, index: int) -> str:
+    tab_item = panel.get("tabItem") or {}
+    if not isinstance(tab_item, dict):
+        tab_item = {}
+    tab_item_props = tab_item.get("tabItemProps") or {}
+    activated_props = tab_item.get("activatedTabItemProps") or {}
+    if not isinstance(tab_item_props, dict):
+        tab_item_props = {}
+    if not isinstance(activated_props, dict):
+        activated_props = {}
+    tab_text = tab_item_props.get("textContent") or {}
+    activated_text = activated_props.get("textContent") or {}
+    if not isinstance(tab_text, dict):
+        tab_text = {}
+    if not isinstance(activated_text, dict):
+        activated_text = {}
+    return (
+        str(
+            tab_text.get("content")
+            or activated_text.get("content")
+            or f"任务组 {index + 1}"
+        ).strip()
+        or f"任务组 {index + 1}"
+    )
+
+
+def _extract_task_groups_from_eva_layer_tree(
+    layer_tree: object,
+) -> list[dict[str, object]]:
+    groups: list[dict[str, object]] = []
+    tabs_components = _find_eva_components(
+        layer_tree,
+        "EvaTabs",
+        descend_into_matches=True,
+    )
+    for tabs_component in tabs_components:
+        tabs_props = tabs_component.get("props") or {}
+        if not isinstance(tabs_props, dict):
+            tabs_props = {}
+        active_panel_id = str(tabs_props.get("activatedTabPanelId") or "")
+        panels = _find_eva_components(
+            tabs_component.get("slots") or [],
+            "EvaTabs.Panel",
+            stop_at=frozenset({"EvaTabs"}),
+        )
+        for index, panel_component in enumerate(panels):
+            panel = panel_component.get("props") or {}
+            if not isinstance(panel, dict):
+                continue
+
+            task_ids: list[str] = []
+            seen: set[str] = set()
+            task_components = _find_eva_components(
+                panel_component.get("slots") or [],
+                "EraTasklistPc",
+                stop_at=frozenset({"EvaTabs", "EvaTabs.Panel"}),
+            )
+            for task_component in task_components:
+                props = task_component.get("props") or {}
+                if isinstance(props, dict):
+                    task_ids.extend(_extract_task_ids_from_task_group(props, seen))
+            if not task_ids:
+                continue
+
+            groups.append(
+                {
+                    "label": _task_group_label(panel, index),
+                    "task_ids": task_ids,
+                    "active": str(panel.get("id") or "") == active_panel_id,
+                }
+            )
+    return groups
+
+
 def extract_bili_live_task_groups_from_state(
     state: dict,
 ) -> list[dict[str, object]]:
+    if not isinstance(state, dict):
+        return []
     task_groups = state.get("EraTasklistPc") or []
     position_boxes = state.get("EvaPositionBox") or []
     panels = state.get("EvaTabs.Panel") or []
@@ -165,8 +331,24 @@ def extract_bili_live_task_groups_from_state(
     if not isinstance(position_boxes, list):
         position_boxes = []
 
+    # Some current activities have task lists without any DAY tabs/panels.
+    # Keep separate lists as separate choices rather than guessing a date map.
+    if not panels:
+        groups = []
+        for index, task_group in enumerate(task_groups):
+            if not isinstance(task_group, dict):
+                continue
+            task_ids = _extract_task_ids_from_task_group(task_group, set())
+            if task_ids:
+                groups.append({
+                    "label": f"任务组 {index + 1}",
+                    "task_ids": task_ids,
+                    "active": len(task_groups) == 1,
+                })
+        return groups
+
     active_panel_id = ""
-    if tabs and isinstance(tabs[0], dict):
+    if isinstance(tabs, list) and tabs and isinstance(tabs[0], dict):
         active_panel_id = str(tabs[0].get("activatedTabPanelId") or "")
 
     groups: list[dict[str, object]] = []
@@ -179,29 +361,6 @@ def extract_bili_live_task_groups_from_state(
         if not isinstance(panel, dict) or index >= len(task_group_indexes_by_panel):
             continue
 
-        tab_item = panel.get("tabItem") or {}
-        if not isinstance(tab_item, dict):
-            tab_item = {}
-        tab_item_props = tab_item.get("tabItemProps") or {}
-        activated_props = tab_item.get("activatedTabItemProps") or {}
-        if not isinstance(tab_item_props, dict):
-            tab_item_props = {}
-        if not isinstance(activated_props, dict):
-            activated_props = {}
-        tab_text = tab_item_props.get("textContent") or {}
-        activated_text = activated_props.get("textContent") or {}
-        if not isinstance(tab_text, dict):
-            tab_text = {}
-        if not isinstance(activated_text, dict):
-            activated_text = {}
-        label = (
-            str(
-                tab_text.get("content")
-                or activated_text.get("content")
-                or f"任务组 {index + 1}"
-            ).strip()
-            or f"任务组 {index + 1}"
-        )
         panel_id = str(panel.get("id") or "")
 
         task_ids: list[str] = []
@@ -219,7 +378,7 @@ def extract_bili_live_task_groups_from_state(
 
         groups.append(
             {
-                "label": label,
+                "label": _task_group_label(panel, index),
                 "task_ids": task_ids,
                 "active": panel_id == active_panel_id,
             }
@@ -229,6 +388,26 @@ def extract_bili_live_task_groups_from_state(
 
 
 def extract_bili_live_task_groups(page_html: str) -> list[dict[str, object]]:
+    try:
+        page_data = _extract_json_object_after_marker(
+            page_html,
+            "window.__BILIACT_EVAPAGEDATA__ =",
+        )
+    except (ValueError, json.JSONDecodeError):
+        page_data = {}
+
+    layer_tree = page_data.get("layerTree") if isinstance(page_data, dict) else None
+    if layer_tree is not None:
+        groups = _extract_task_groups_from_eva_layer_tree(layer_tree)
+        if groups:
+            return groups
+
+        eva_state: dict[str, list] = {}
+        _collect_eva_component_props(layer_tree, eva_state)
+        groups = extract_bili_live_task_groups_from_state(eva_state)
+        if groups:
+            return groups
+
     try:
         state = _extract_json_object_after_marker(page_html, "window.__initialState =")
     except (ValueError, json.JSONDecodeError):

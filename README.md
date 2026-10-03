@@ -9,7 +9,7 @@
 
 - GUI 自动保存最后一次输入或同步成功的 Cookie，重启后自动恢复。
 - 提供 Chrome 配套扩展，从当前 Chrome Profile 读取已登录的 Bilibili Cookie，无需在临时浏览器中重复登录。
-- 输入直播间号后按 Enter，或点击任务 ID 右侧的自动获取，即可打开直播间并解析任务 ID。
+- 点击任务 ID 右侧“自动获取”直接从直播间 HTML 解析，无需浏览器或 WebDriver；“浏览器获取”及房间号 Enter 快捷键保留浏览器后备流程。
 - 自动点击页面中可见的 DAY 任务标签，并监听真实的 `/x/task/totalv2` 请求。
 - 检测到多个日期任务组时弹出选择框；同一日期存在多个任务时自动用逗号合并。
 - 保留临时 Chrome / Edge 自动登录流程作为 Cookie 获取的后备方案。
@@ -18,7 +18,18 @@
 
 1. 从 [Releases](https://github.com/MarchPhantasia/BiliBiliDropsMiner/releases/latest) 下载对应平台的发行包。
 2. Windows 解压后运行 `Bilibili Drops Miner.exe`；macOS 将应用拖入 `Applications`。
-3. 填写 Cookie 和直播间号，按 Enter 自动获取任务 ID，然后点击“启动”。
+3. 用“扫码登录”或 Chrome 插件填入 Cookie，填写直播间号，点击任务 ID 的“自动获取”；账号校验通过后点击“启动”。
+
+## 上游 1.7.0 整合
+
+本次整合来源是 `mi0e/BiliBiliDropsMiner` 的 `v1.7.0`（`a0d8bd51728aabaef66c651613324adba15d9ce8`），不是本 fork 自己的同名标签。包含：
+
+- `8afa937`：新版活动页 `__BILIACT_EVAPAGEDATA__.layerTree` 解析与静态/浏览器双模式任务发现。
+- 扫码登录、账号校验与 Cookie 失效/账号变化自动停机。
+- 可选自动领奖、配置持久化及停止/心跳阻塞修复。
+- GitHub Actions 正式版/预览版发布选项；发布地址仍指向本 fork，不会发布到上游。
+
+在上游解析器之上补充了无 DAY 标签的任务列表支持。保留本地现代化界面、Cookie 持久化、Chrome 配套扩展、Native Messaging、Windows Driver 版本检查和单任务低内存构建。未混入上游 1.7.0 之后的 Docker WebUI/仪表盘功能。
 
 发布包目前使用 ad-hoc 签名，未做 Apple notarization。只应从本仓库 Release 下载，并先核对 Release 中提供的 SHA-256。
 
@@ -55,16 +66,19 @@ Windows 版每次启动及每次同步前都会把用户级 Native Messaging 清
 
 ## 自动获取任务 ID
 
-在“房间号”中输入直播间 URL 末尾的数字，例如 `23612045`，然后按 Enter。程序会用一个独立的 Chrome / Edge 会话打开：
+在“房间号”中输入直播间 URL 末尾的数字，例如 `23612045`，点击“自动获取”。程序会通过 HTTP 读取静态页面，优先解析新版 `layerTree`，兼容旧版 `__initialState`。这一步不使用 Cookie、不启动浏览器，也不依赖插件或 WebDriver。
+
+若静态页面没有任务数据，可点击“浏览器获取”（或在房间号中按 Enter）。程序会用一个独立的 Chrome / Edge 会话打开：
 
 ```text
 https://live.bilibili.com/23612045
 ```
 
-程序会依次点击直播页的 DAY 标签，从网络日志中的 `totalv2` 请求读取当前标签对应的 `task_ids`。若页面没有生成请求，则回退解析 `window.__initialState.EraTasklistPc`。
+浏览器模式先解析页面 HTML，再尝试点击 DAY 标签读取 `totalv2` 请求和运行时状态。即使临时扩展未回传 HTML，也可通过 WebDriver 读取页面源码。
 
 - 多个 DAY：弹出任务组选择框。
 - 同一 DAY 多个任务：写入逗号分隔的多个 ID。
+- 无 DAY 标签：解析独立任务列表；只有一组时直接回填。
 - 未检测到任务：确认该直播间当前存在掉宝活动后重试。
 
 `totalv2` 是已知任务 ID 的进度查询接口；任务 ID 本身来自直播活动页面的数据和标签交互，而不是通过房间号直接查询 `totalv2` 得到。
@@ -73,6 +87,8 @@ https://live.bilibili.com/23612045
 
 - 多房间并发挂机，每个房间可配置多个会话。
 - 任务进度自动轮询和手动刷新。
+- 本地二维码生成和扫码登录；账号状态显示、Cookie 失效或切换账号时自动停机。
+- “自动领取”默认关闭；勾选后在刷新检测到任务完成时领取奖励，并保存该开关到配置。
 - Gotify、Server 酱通知。
 - GUI 配置导入/导出、运行日志和任务完成提醒。
 - CLI 模式，适合服务器或纯命令行环境。
@@ -111,7 +127,7 @@ python bilibili.py --help
 python build_nuitka.py --target gui --clean
 ```
 
-唯一发行目录为 `dist-nuitka/Bilibili Drops Miner/`。构建完成后可删除 `.nuitka-cache`、`*.build`、`*.dist` 和 `__pycache__`；这些目录不属于发行包。
+唯一发行目录为 `dist-nuitka/Bilibili Drops Miner/`，需保留其中的全部依赖文件，不能只复制 EXE。构建固定使用 `--jobs=1 --low-memory --lto=no`。Nuitka 成功后自动删除中间 `.build`；可另行清理仓库的 `.nuitka-cache` 和源码 `__pycache__`，不要删除发行目录中的依赖。
 
 ## 构建 macOS 应用
 
@@ -160,8 +176,8 @@ python -m unittest discover -s tests -v
 
 ## 免责声明
 
-本项目仅供个人学习和研究，不保证稳定性或任务结果。请遵守 Bilibili 服务条款、活动规则和所在地法律法规；使用本项目产生的后果由使用者承担，禁止商业用途。
+本项目主要用于个人学习和研究，不保证稳定性或任务结果。软件授权范围以 MIT License 为准；使用本项目请遵守第三方权利与平台规则。
 
 ## License 与致谢
 
-本 fork 基于 [mi0e/BiliBiliDropsMiner](https://github.com/mi0e/BiliBiliDropsMiner)，保留上游项目的作者归属。上游 README 将项目标注为 MIT，请同时查阅上游仓库的许可说明。
+本 fork 基于 [mi0e/BiliBiliDropsMiner](https://github.com/mi0e/BiliBiliDropsMiner)，保留上游作者归属和随 1.7.0 引入的 [MIT LICENSE](LICENSE)。

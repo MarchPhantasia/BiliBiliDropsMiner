@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import shutil
 import subprocess
 import sys
@@ -52,6 +53,59 @@ def configure_chromium_audio(options: Any, *, mute_audio: bool) -> None:
         options.add_argument("--mute-audio")
 
 
+def _windows_file_major_version(path: str | Path) -> int | None:
+    """Read a Windows executable's embedded major file version."""
+    if sys.platform != "win32":
+        return None
+
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        version = ctypes.WinDLL("version", use_last_error=True)
+        filename = str(path)
+        size = version.GetFileVersionInfoSizeW(filename, None)
+        if not size:
+            return None
+        data = ctypes.create_string_buffer(size)
+        if not version.GetFileVersionInfoW(filename, 0, size, data):
+            return None
+
+        class FixedFileInfo(ctypes.Structure):
+            _fields_ = [
+                ("signature", wintypes.DWORD),
+                ("struct_version", wintypes.DWORD),
+                ("file_version_ms", wintypes.DWORD),
+                ("file_version_ls", wintypes.DWORD),
+            ]
+
+        value = ctypes.c_void_p()
+        value_size = wintypes.UINT()
+        if not version.VerQueryValueW(
+            data, "\\", ctypes.byref(value), ctypes.byref(value_size)
+        ):
+            return None
+        info = ctypes.cast(value, ctypes.POINTER(FixedFileInfo)).contents
+        return int(info.file_version_ms >> 16)
+    except (AttributeError, ImportError, OSError, ValueError):
+        return None
+
+
+def _selenium_cache_path() -> Path | None:
+    candidates = []
+    local_app_data = os.environ.get("LOCALAPPDATA")
+    if local_app_data:
+        candidates.append(Path(local_app_data) / "BiliBiliDropsMiner" / "SeleniumCache")
+    candidates.append(Path(tempfile.gettempdir()) / "BiliBiliDropsMiner" / "SeleniumCache")
+    for candidate in candidates:
+        try:
+            candidate.mkdir(parents=True, exist_ok=True)
+            return candidate
+        except OSError:
+            continue
+    return None
+
+
 def resolve_windows_webdriver(
     browser: str,
     browser_binary: str,
@@ -67,6 +121,7 @@ def resolve_windows_webdriver(
     from selenium.webdriver.common.selenium_manager import SeleniumManager
 
     log = logger or logging.getLogger(__name__)
+    cache_path = _selenium_cache_path()
     base_command = [
         str(SeleniumManager._get_binary()),
         "--browser",
@@ -79,6 +134,8 @@ def resolve_windows_webdriver(
         "--output",
         "json",
     ]
+    if cache_path is not None:
+        base_command.extend(["--cache-path", str(cache_path)])
     attempts = (
         ("本机缓存", ["--offline"], 10),
         ("联网匹配", ["--timeout", "15"], 30),
@@ -127,7 +184,23 @@ def resolve_windows_webdriver(
             continue
 
         driver_path = Path(str(result.get("driver_path") or ""))
+        if not driver_path.is_absolute() and cache_path is not None:
+            driver_path = cache_path / driver_path
         if driver_path.is_file():
+            browser_major = _windows_file_major_version(browser_binary)
+            driver_major = _windows_file_major_version(driver_path)
+            if (
+                browser_major is not None
+                and driver_major is not None
+                and browser_major != driver_major
+            ):
+                message = (
+                    f"Driver 主版本 {driver_major} 与浏览器主版本 "
+                    f"{browser_major} 不匹配"
+                )
+                errors.append(f"{label}：{message}")
+                log.warning("%s %s", browser_label(browser), message)
+                continue
             log.info("已从%s找到 %s Driver", label, browser_label(browser))
             return str(driver_path)
         errors.append(f"{label}没有找到可用 Driver")
@@ -520,6 +593,15 @@ def start_browser_sniff(
                     latest_page = None
                     while page_captured:
                         latest_page = page_captured.pop(0)
+                    if latest_page is None:
+                        # WebDriver can read HTML even if the temporary extension
+                        # is disabled or its localhost reporter is blocked.
+                        try:
+                            latest_page = {"url": driver.current_url}
+                            if need_html:
+                                latest_page["html"] = driver.page_source
+                        except Exception:
+                            latest_page = None
                     if latest_page:
                         cur_url = str(latest_page.get("url") or "")
                         room_id = extract_room_id_from_live_url(cur_url)
@@ -553,6 +635,7 @@ def start_browser_sniff(
 
                 if (
                     need_task_groups
+                    and not html_done
                     and not task_groups_done
                     and on_task_groups is not None
                     and task_group_attempts < 3

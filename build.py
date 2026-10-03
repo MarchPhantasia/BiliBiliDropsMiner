@@ -46,6 +46,9 @@ def build(
 
     cmd.append("--onefile" if onefile else "--onedir")
 
+    if Path("LICENSE").is_file():
+        cmd.extend(["--add-data", f"LICENSE{os.pathsep}."])
+
     if clean:
         cmd.append("--clean")
 

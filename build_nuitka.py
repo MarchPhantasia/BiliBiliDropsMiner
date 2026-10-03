@@ -81,6 +81,9 @@ def build(
     if ICON_PATH.exists() and sys.platform == "win32":
         cmd.append(f"--windows-icon-from-ico={ICON_PATH}")
 
+    if Path("LICENSE").is_file():
+        cmd.append("--include-data-files=LICENSE=LICENSE")
+
     if sys.platform == "win32":
         # Keep Windows builds reproducible with the locally installed MSYS2 GCC.
         cmd.extend(

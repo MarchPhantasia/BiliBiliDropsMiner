@@ -300,6 +300,37 @@ class BrowserSnifferTest(unittest.TestCase):
         self.assertNotIn("--offline", online_call.args[0])
         self.assertIn("--timeout", online_call.args[0])
 
+    def test_windows_webdriver_manager_rejects_stale_cached_driver(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            manager = Path(temp_dir) / "selenium-manager.exe"
+            driver = Path(temp_dir) / "chromedriver.exe"
+            manager.touch()
+            driver.touch()
+            result = subprocess.CompletedProcess(
+                [],
+                0,
+                json.dumps({"logs": [], "result": {"driver_path": str(driver)}}).encode(),
+                b"",
+            )
+
+            with patch(
+                "selenium.webdriver.common.selenium_manager.SeleniumManager._get_binary",
+                return_value=manager,
+            ), patch.object(
+                browser_sniffer.subprocess,
+                "run",
+                side_effect=[result, result],
+            ), patch.object(
+                browser_sniffer,
+                "_windows_file_major_version",
+                side_effect=[154, 148, 154, 148],
+            ):
+                with self.assertRaisesRegex(RuntimeError, "不匹配"):
+                    resolve_windows_webdriver(
+                        "chrome",
+                        r"C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
+                    )
+
     def test_configure_chromium_audio_only_mutes_when_requested(self) -> None:
         class FakeOptions:
             def __init__(self) -> None:
@@ -612,6 +643,59 @@ class BrowserActionsTest(unittest.TestCase):
 
         self.assertEqual(events["rooms"], [23612045])
         self.assertEqual(events["task_ids"], ["task-a,task-b"])
+
+    def test_static_discovery_does_not_launch_browser(self) -> None:
+        actions, events = self._build_actions()
+
+        class ImmediateThread:
+            def __init__(self, *, target, **kwargs):
+                self.target = target
+
+            def start(self):
+                self.target()
+
+        groups = [{"label": "今天", "task_ids": ["a", "b"], "active": True}]
+        with patch("bilibili_drops_miner.gui_parts.browser_actions.threading.Thread", ImmediateThread), patch(
+            "bilibili_drops_miner.gui_parts.browser_actions.fetch_live_task_groups",
+            return_value=groups,
+        ) as fetch, patch.object(actions, "browser_sniff") as sniff:
+            actions.auto_fetch_task_ids_mode1(23612045)
+        fetch.assert_called_once_with(23612045)
+        sniff.assert_not_called()
+        self.assertEqual(events["task_ids"], ["a,b"])
+        self.assertFalse(actions._task_discovery_pending)
+
+    def test_static_discovery_handles_empty_error_and_duplicate(self) -> None:
+        actions, events = self._build_actions()
+        with patch("bilibili_drops_miner.gui_parts.browser_actions.threading.Thread") as thread, patch(
+            "bilibili_drops_miner.gui_parts.browser_actions.fetch_live_task_groups",
+            return_value=[],
+        ) as fetch:
+            actions.auto_fetch_task_ids_mode1(1)
+            actions.auto_fetch_task_ids_mode1(1)
+            thread.assert_called_once()
+            thread.call_args.kwargs["target"]()
+            self.assertFalse(actions._task_discovery_pending)
+            fetch.side_effect = RuntimeError("sensitive response")
+            actions.auto_fetch_task_ids_mode1(1)
+            thread.call_args.kwargs["target"]()
+        self.assertIn("浏览器获取", events["warnings"][-1][1])
+        self.assertIn("浏览器获取", events["errors"][-1][1])
+        self.assertNotIn("sensitive", events["errors"][-1][1])
+        self.assertFalse(actions._task_discovery_pending)
+
+    def test_browser_mode_parses_html_without_network_response(self) -> None:
+        actions, events = self._build_actions()
+        with patch("bilibili_drops_miner.gui_parts.browser_actions.QMessageBox.question", return_value=QMessageBox.Ok), patch.object(
+            actions, "pick_browser", return_value="chrome"
+        ), patch.object(actions, "browser_sniff") as sniff:
+            actions.auto_fetch_task_ids_mode2(1)
+        callback = sniff.call_args.kwargs["on_page_html"]
+        with patch("bilibili_drops_miner.gui_parts.browser_actions.extract_bili_live_task_groups", return_value=[
+            {"label": "今天", "task_ids": ["html-task"], "active": True}
+        ]):
+            self.assertTrue(callback("<html>", "https://live.bilibili.com/1"))
+        self.assertEqual(events["task_ids"], ["html-task"])
 
     def test_auto_fetch_task_ids_handles_clicked_task_groups(self) -> None:
         actions, events = self._build_actions()

@@ -10,10 +10,15 @@ from unittest.mock import patch
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtCore import QSettings
-from PySide6.QtWidgets import QApplication, QFileDialog
+from PySide6.QtWidgets import QApplication, QDialog, QFileDialog
 
+from bilibili_drops_miner.config import MinerConfig
 from bilibili_drops_miner.gui_parts.app_style import configure_qt_app
-from bilibili_drops_miner.gui_parts.config_io import save_config_data
+from bilibili_drops_miner.gui_parts.config_io import (
+    build_config_payload,
+    save_config_data,
+    values_from_config_data,
+)
 from bilibili_drops_miner.gui_parts.gui_state import GuiStateStore
 from bilibili_drops_miner.gui_parts.main_window import MinerGUI
 
@@ -39,13 +44,33 @@ class GuiPersistenceTests(unittest.TestCase):
             "room_ids": [123, 456],
             "thread_count": 3,
             "reconnect_delay_seconds": 11,
-            "enable_web_heartbeat": True,
             "task_ids": ["task-a", "task-b"],
             "task_query_interval_seconds": 42,
             "notify_urls": ["gotify://example.invalid/token"],
             "notify_on_task_complete": False,
+            "auto_claim_rewards": True,
             "verbose": True,
         }
+
+    def test_legacy_config_defaults_auto_claim_to_disabled(self) -> None:
+        payload = self._config_payload()
+        payload.pop("auto_claim_rewards")
+
+        self.assertFalse(values_from_config_data(payload).auto_claim_rewards)
+
+    def test_legacy_web_heartbeat_field_is_ignored_and_not_saved(self) -> None:
+        legacy_payload = self._config_payload()
+        legacy_payload["enable_web_heartbeat"] = False
+
+        values = values_from_config_data(legacy_payload)
+        self.assertEqual(values.rooms_text, "123,456")
+
+        saved_payload = build_config_payload(
+            MinerConfig(cookie=values.cookie, room_ids=[123, 456]),
+            verbose=values.verbose,
+            auto_claim_rewards=values.auto_claim_rewards,
+        )
+        self.assertNotIn("enable_web_heartbeat", saved_payload)
 
     def test_first_launch_geometry_intersects_primary_screen(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -140,6 +165,7 @@ class GuiPersistenceTests(unittest.TestCase):
                     "gotify://example.invalid/token",
                 )
                 self.assertTrue(window.disable_task_notify_check.isChecked())
+                self.assertTrue(window.auto_claim_rewards_check.isChecked())
                 self.assertTrue(window.verbose_check.isChecked())
             finally:
                 window.close()
@@ -267,6 +293,7 @@ class GuiPersistenceTests(unittest.TestCase):
             state = self._state_for(temp_dir)
             window = MinerGUI(gui_state=state)
             window.cookie_edit.setText("SESSDATA=test; bili_jct=test")
+            window.auto_claim_rewards_check.setChecked(True)
             try:
                 with patch.object(
                     QFileDialog,
@@ -278,8 +305,49 @@ class GuiPersistenceTests(unittest.TestCase):
                 self.assertEqual(state.last_config_path(), config_path.resolve())
                 payload = json.loads(config_path.read_text(encoding="utf-8"))
                 self.assertEqual(payload["cookie"], "SESSDATA=test; bili_jct=test")
+                self.assertTrue(payload["auto_claim_rewards"])
             finally:
                 window.close()
+
+    def test_qr_login_is_wired_to_cookie_field_and_window_close_cancels(self) -> None:
+        instances = []
+
+        class FakeQrLoginDialog(QDialog):
+            def __init__(self, parent, apply_cookie) -> None:
+                super().__init__(parent)
+                self.apply_cookie = apply_cookie
+                self.started = False
+                self.cancelled = False
+                instances.append(self)
+
+            def start_session(self) -> None:
+                self.started = True
+
+            def cancel_session(self) -> None:
+                self.cancelled = True
+
+        with tempfile.TemporaryDirectory() as temp_dir, patch(
+            "bilibili_drops_miner.gui_parts.main_window.QrLoginDialog",
+            FakeQrLoginDialog,
+        ):
+            window = MinerGUI(gui_state=self._state_for(temp_dir))
+            window.qr_login_cookie()
+            dialog = instances[0]
+
+            self.assertTrue(dialog.started)
+            self.assertIs(dialog.parent(), window)
+            dialog.apply_cookie("SESSDATA=session; bili_jct=csrf; DedeUserID=42")
+            self.assertEqual(
+                window.cookie_edit.text(),
+                "SESSDATA=session; bili_jct=csrf; DedeUserID=42",
+            )
+
+            # A visible session is reused instead of starting a second one.
+            window.qr_login_cookie()
+            self.assertEqual(len(instances), 1)
+
+            window.close()
+            self.assertTrue(dialog.cancelled)
 
 
 if __name__ == "__main__":

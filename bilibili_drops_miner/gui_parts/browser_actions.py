@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import threading
 import time
 from collections.abc import Callable
 from typing import Any
@@ -9,6 +10,7 @@ from PySide6.QtCore import QTimer
 from PySide6.QtGui import QGuiApplication
 from PySide6.QtWidgets import QInputDialog, QMessageBox, QWidget
 
+from bilibili_drops_miner.client_parts.task_discovery import fetch_live_task_groups
 from bilibili_drops_miner.gui_parts.browser_sniffer import start_browser_sniff
 from bilibili_drops_miner.gui_parts.chrome_companion import (
     chrome_companion_is_available,
@@ -17,6 +19,7 @@ from bilibili_drops_miner.gui_parts.chrome_companion import (
     open_extension_setup,
 )
 from bilibili_drops_miner.gui_parts.gui_state import GuiStateStore
+from bilibili_drops_miner.utils import extract_bili_live_task_groups
 from bilibili_drops_miner.gui_parts.browser_utils import (
     available_browsers,
     browser_label,
@@ -59,6 +62,8 @@ class BrowserActions:
         self._chrome_sync_request_id: str | None = None
         self._chrome_sync_deadline = 0.0
         self._browser_sniff_thread: Any | None = None
+        self._task_discovery_lock = threading.Lock()
+        self._task_discovery_pending = False
 
     @staticmethod
     def find_browser(name: str) -> bool:
@@ -260,7 +265,54 @@ class BrowserActions:
             browser_preference=browser,
         )
 
-    def auto_fetch_task_ids(self, room_id: int) -> None:
+    def auto_fetch_task_ids_mode1(self, room_id: int) -> None:
+        """Fetch task IDs directly from the live-room HTML."""
+        with self._task_discovery_lock:
+            if self._task_discovery_pending:
+                self._post_ui_task(
+                    self._show_warning,
+                    "提示",
+                    "自动获取任务 ID 正在执行，请稍候。",
+                )
+                return
+            self._task_discovery_pending = True
+
+        def worker() -> None:
+            try:
+                task_groups = fetch_live_task_groups(room_id)
+                if not task_groups:
+                    self._post_ui_task(
+                        self._show_warning,
+                        "提示",
+                        "静态页面未解析到任务 ID，请使用“浏览器获取”。",
+                    )
+                    return
+                self._post_ui_task(
+                    self.apply_selected_task_group,
+                    room_id,
+                    task_groups,
+                )
+            except Exception as exc:
+                self._logger.warning(
+                    "静态获取任务 ID 失败: %s",
+                    type(exc).__name__,
+                )
+                self._post_ui_task(
+                    self._show_error,
+                    "错误",
+                    "静态获取任务 ID 失败，请使用“浏览器获取”重试。",
+                )
+            finally:
+                with self._task_discovery_lock:
+                    self._task_discovery_pending = False
+
+        threading.Thread(
+            target=worker,
+            name="task-id-static-discovery",
+            daemon=True,
+        ).start()
+
+    def auto_fetch_task_ids_mode2(self, room_id: int) -> None:
         ok = QMessageBox.question(
             self._parent,
             "无需登录，自动获取任务ID",
@@ -285,6 +337,10 @@ class BrowserActions:
                 return False
             self._post_ui_task(self.apply_selected_task_group, room_id, task_groups)
             return True
+
+        def on_page_html(page_html: str, page_url: str) -> bool:
+            groups = extract_bili_live_task_groups(page_html)
+            return on_task_groups(groups, page_url)
 
         def on_match(payload: Any) -> None:
             payload_data = payload if isinstance(payload, dict) else {}
@@ -316,12 +372,17 @@ class BrowserActions:
             "/x/task/totalv2",
             f"已打开直播间 {room_id}，正在获取任务 ID",
             on_network_match=on_match,
+            on_page_html=on_page_html,
             on_task_groups=on_task_groups,
             browser_preference=browser,
             finish_on_any=True,
             initial_url=f"https://live.bilibili.com/{room_id}",
             mute_audio=True,
         )
+
+    def auto_fetch_task_ids(self, room_id: int) -> None:
+        """Backward-compatible alias for browser-based task discovery."""
+        self.auto_fetch_task_ids_mode2(room_id)
 
     def _auto_fetch_cookie_with_temporary_browser(self) -> None:
         ok = QMessageBox.question(
