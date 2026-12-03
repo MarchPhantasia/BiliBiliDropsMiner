@@ -295,6 +295,17 @@ def build_main_window_layout(
 
     root_layout.addWidget(log_card)
 
+    # Reserve the expanded layout's minimum window size before restoring saved
+    # geometry. Font metrics vary across platforms; a fixed 760px minimum can
+    # clip the log panel. Measuring while the window is hidden avoids resizing
+    # the window when the user later expands or collapses the log.
+    central.ensurePolished()
+    log_text.setVisible(True)
+    root_layout.invalidate()
+    window.setMinimumSize(window.minimumSize().expandedTo(root_layout.minimumSize()))
+    log_text.setVisible(False)
+    root_layout.invalidate()
+
     return MainWindowWidgets(
         cookie_edit=cookie_edit,
         rooms_edit=rooms_edit,
