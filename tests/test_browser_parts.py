@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import json
-import subprocess
+import threading
 import tempfile
 import unittest
 from pathlib import Path
@@ -27,7 +27,6 @@ from bilibili_drops_miner.gui_parts.browser_utils import (
     extract_room_id_from_live_url,
 )
 from bilibili_drops_miner.gui_parts.extension_builder import (
-    build_chrome_network_injector_js,
     build_page_reporter_js,
     write_chrome_extension,
     write_edge_extension,
@@ -220,31 +219,20 @@ class ExtensionBuilderTest(unittest.TestCase):
 
 
 class BrowserSnifferTest(unittest.TestCase):
-    def test_windows_webdriver_manager_does_not_inherit_gui_stdin(self) -> None:
+    def test_windows_webdriver_manager_uses_cancellable_runner(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             manager = Path(temp_dir) / "selenium-manager.exe"
             driver = Path(temp_dir) / "msedgedriver.exe"
             manager.touch()
             driver.touch()
-            payload = json.dumps(
-                {
-                    "logs": [],
-                    "result": {
-                        "code": 0,
-                        "message": "",
-                        "driver_path": str(driver),
-                        "browser_path": r"C:\Program Files\Microsoft\Edge\msedge.exe",
-                    },
-                }
-            ).encode()
-            completed = subprocess.CompletedProcess([], 0, payload, b"")
+            completed = {"driver_path": str(driver)}
 
             with patch(
                 "selenium.webdriver.common.selenium_manager.SeleniumManager._get_binary",
                 return_value=manager,
             ), patch.object(
-                browser_sniffer.subprocess,
-                "run",
+                browser_sniffer,
+                "run_manager",
                 return_value=completed,
             ) as run:
                 resolved = resolve_windows_webdriver(
@@ -253,8 +241,8 @@ class BrowserSnifferTest(unittest.TestCase):
                 )
 
         self.assertEqual(resolved, str(driver))
-        self.assertEqual(run.call_args.kwargs["stdin"], subprocess.DEVNULL)
-        self.assertTrue(run.call_args.kwargs["capture_output"])
+        self.assertIn("MIXED", run.call_args.args[0])
+        self.assertIsInstance(run.call_args.args[2], threading.Event)
         self.assertEqual(run.call_args.kwargs["timeout"], 10)
         self.assertIn("--offline", run.call_args.args[0])
         self.assertIn("--avoid-browser-download", run.call_args.args[0])
@@ -265,27 +253,15 @@ class BrowserSnifferTest(unittest.TestCase):
             driver = Path(temp_dir) / "chromedriver.exe"
             manager.touch()
             driver.touch()
-            missing = subprocess.CompletedProcess(
-                [],
-                0,
-                json.dumps({"logs": [], "result": {"driver_path": ""}}).encode(),
-                b"",
-            )
-            found = subprocess.CompletedProcess(
-                [],
-                0,
-                json.dumps(
-                    {"logs": [], "result": {"driver_path": str(driver)}}
-                ).encode(),
-                b"",
-            )
+            missing = RuntimeError("No cached driver")
+            found = {"driver_path": str(driver)}
 
             with patch(
                 "selenium.webdriver.common.selenium_manager.SeleniumManager._get_binary",
                 return_value=manager,
             ), patch.object(
-                browser_sniffer.subprocess,
-                "run",
+                browser_sniffer,
+                "run_manager",
                 side_effect=[missing, found],
             ) as run:
                 resolved = resolve_windows_webdriver(
@@ -306,19 +282,14 @@ class BrowserSnifferTest(unittest.TestCase):
             driver = Path(temp_dir) / "chromedriver.exe"
             manager.touch()
             driver.touch()
-            result = subprocess.CompletedProcess(
-                [],
-                0,
-                json.dumps({"logs": [], "result": {"driver_path": str(driver)}}).encode(),
-                b"",
-            )
+            result = {"driver_path": str(driver)}
 
             with patch(
                 "selenium.webdriver.common.selenium_manager.SeleniumManager._get_binary",
                 return_value=manager,
             ), patch.object(
-                browser_sniffer.subprocess,
-                "run",
+                browser_sniffer,
+                "run_manager",
                 side_effect=[result, result],
             ), patch.object(
                 browser_sniffer,
@@ -482,6 +453,13 @@ class BrowserSnifferTest(unittest.TestCase):
 
 
 class BrowserActionsTest(unittest.TestCase):
+    def setUp(self) -> None:
+        patcher = patch(
+            "bilibili_drops_miner.gui_parts.browser_actions.BrowserPreparationDialog"
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     class _ChromeSyncState:
         def __init__(self) -> None:
             self.request = ""
@@ -597,19 +575,15 @@ class BrowserActionsTest(unittest.TestCase):
     def test_browser_sniff_rejects_duplicate_background_task(self) -> None:
         actions, events = self._build_actions()
 
-        class ActiveThread:
-            @staticmethod
-            def is_alive() -> bool:
-                return True
-
-        actions._browser_sniff_thread = ActiveThread()
+        actions._browser_cancel = threading.Event()
+        actions._preparation_dialog = object()
         with patch(
             "bilibili_drops_miner.gui_parts.browser_actions.start_browser_sniff"
         ) as start:
             actions.browser_sniff(None, "hint", browser_preference="chrome")
 
         start.assert_not_called()
-        self.assertEqual(events["warnings"][0][0], "浏览器正在启动")
+        self.assertEqual(events["warnings"][0][0], "提示")
 
     def test_auto_fetch_task_ids_handles_network_payload(self) -> None:
         actions, events = self._build_actions()

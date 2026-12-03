@@ -61,6 +61,8 @@ class TaskController:
         complete_task_refresh: Callable[[str, bool], None],
         post_ui_task: Callable[..., None],
         get_auto_claim_enabled: Callable[[], bool] | None = None,
+        get_observation_token: Callable[[], object] | None = None,
+        on_observation: Callable[[object, list | None], None] | None = None,
     ) -> None:
         self._get_cookie = get_cookie
         self._get_room_ids = get_room_ids
@@ -71,6 +73,8 @@ class TaskController:
         self._complete_task_refresh = complete_task_refresh
         self._post_ui_task = post_ui_task
         self._get_auto_claim_enabled = get_auto_claim_enabled or (lambda: False)
+        self._get_observation_token = get_observation_token or (lambda: None)
+        self._on_observation = on_observation
         self._task_refresh_lock = threading.Lock()
         self._task_refresh_inflight = False
         self._task_refresh_queued = False
@@ -229,9 +233,11 @@ class TaskController:
             self._task_refresh_inflight = True
 
         self._set_task_progress_text("正在刷新任务进度...")
+        observation_token = self._get_observation_token()
 
         def _do() -> None:
             result_text = ""
+            progresses = None
             auto_claim_task_ids: set[str] = set()
             try:
 
@@ -270,6 +276,8 @@ class TaskController:
                         rerun = True
                         self._task_refresh_queued = False
                 self._post_ui_task(self._complete_task_refresh, result_text, rerun)
+                if self._on_observation is not None:
+                    self._post_ui_task(self._on_observation, observation_token, progresses)
                 if auto_claim_task_ids:
                     logging.getLogger(__name__).info(
                         "检测到 %s 个已完成任务，触发自动领取",

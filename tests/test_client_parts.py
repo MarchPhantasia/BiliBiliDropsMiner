@@ -15,6 +15,7 @@ from bilibili_drops_miner.client_parts.cookies import (
     build_mission_headers,
 )
 from bilibili_drops_miner.client_parts.models import MissionRewardInfo, TaskProgress
+from bilibili_drops_miner.client_parts.live import parse_room_title
 from bilibili_drops_miner.client_parts.profile import (
     parse_self_info,
     validate_nav_payload,
@@ -32,6 +33,13 @@ from bilibili_drops_miner.client_parts.wbi import (
 
 
 class ClientPartsTest(unittest.TestCase):
+    def test_room_title_parsing_does_not_require_live_area(self) -> None:
+        self.assertEqual(parse_room_title({"code": 0, "data": {"title": " 房间名 "}}), "房间名")
+        self.assertEqual(parse_room_title({"code": 0, "data": {}}), "")
+        self.assertEqual(parse_room_title({"code": 0, "data": {"title": 123}}), "")
+        with self.assertRaises(ValueError):
+            parse_room_title({"code": -1})
+
     def test_fetch_live_task_groups_follows_redirect_and_sets_headers(self) -> None:
         requests: list[httpx.Request] = []
         state = {
@@ -216,6 +224,21 @@ class ClientPartsTest(unittest.TestCase):
                 cookie_header=cookie_header,
             )["Referer"].endswith("task_id=task%20id")
         )
+
+
+class SanitizeUrlTest(unittest.TestCase):
+    def test_masks_prefixed_and_webhook_credentials(self) -> None:
+        from bilibili_drops_miner.client_parts.http import sanitize_url
+
+        text = sanitize_url(
+            "https://example.invalid/a?csrf_token=fake1&access_token=fake2"
+            "&key=fake3&qrcode_key=fake4&benchmark=fake5&s=fake6&ts=1&room_id=7"
+        )
+        for secret in ("fake1", "fake2", "fake3", "fake4", "fake5", "fake6"):
+            self.assertNotIn(secret, text)
+        self.assertIn("qrcode_key=***", text)
+        self.assertIn("ts=1", text)
+        self.assertIn("room_id=7", text)
 
 
 if __name__ == "__main__":

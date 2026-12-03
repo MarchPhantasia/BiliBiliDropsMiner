@@ -39,3 +39,14 @@ BUTTON_STYLES: dict[str, str] = {
 CARD_STYLE = (
     "QFrame#card{background:#111113;border:1px solid #27272a;border-radius:8px;}"
 )
+
+# Shared dialog styling, retaining this fork's neutral desktop palette.
+DIALOG_STYLE = (
+    "QDialog{background:#111113;color:#fafafa;}"
+    "QLabel{color:#e4e4e7;}"
+    "QPushButton{background:#27272a;color:#fafafa;border:1px solid #3f3f46;"
+    "border-radius:6px;padding:8px 18px;min-width:92px;}"
+    "QPushButton:hover{background:#3f3f46;border-color:#a1a1aa;}"
+    "QPushButton#primary{background:#fafafa;color:#09090b;border-color:#fafafa;}"
+    "QPushButton#primary:hover{background:#e4e4e7;}"
+)

@@ -4,7 +4,6 @@ import json
 import logging
 import os
 import shutil
-import subprocess
 import sys
 import tempfile
 import threading
@@ -15,6 +14,11 @@ from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import parse_qs, urlparse
 
+from bilibili_drops_miner.gui_parts.browser_driver import (
+    BrowserPreparationCancelled,
+    prepare_driver,
+    run_manager,
+)
 from bilibili_drops_miner.gui_parts.browser_utils import (
     browser_label,
     browser_try_order,
@@ -111,6 +115,8 @@ def resolve_windows_webdriver(
     browser_binary: str,
     *,
     logger: logging.Logger | None = None,
+    on_status: Callable[[str], None] | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> str:
     """Resolve a driver without inheriting an invalid GUI stdin handle.
 
@@ -121,6 +127,8 @@ def resolve_windows_webdriver(
     from selenium.webdriver.common.selenium_manager import SeleniumManager
 
     log = logger or logging.getLogger(__name__)
+    report_status = on_status or (lambda _status: None)
+    cancel = cancel_event if cancel_event is not None else threading.Event()
     cache_path = _selenium_cache_path()
     base_command = [
         str(SeleniumManager._get_binary()),
@@ -132,7 +140,9 @@ def resolve_windows_webdriver(
         "--language-binding",
         "python",
         "--output",
-        "json",
+        "MIXED",
+        "--trace",
+        "--avoid-stats",
     ]
     if cache_path is not None:
         base_command.extend(["--cache-path", str(cache_path)])
@@ -142,45 +152,20 @@ def resolve_windows_webdriver(
     )
     errors: list[str] = []
     for label, extra_arguments, process_timeout in attempts:
+        if cancel.is_set():
+            raise BrowserPreparationCancelled()
+        report_status(f"正在通过{label}匹配 {browser_label(browser)} 驱动…")
         command = [*base_command, *extra_arguments]
         try:
-            completed = subprocess.run(
-                command,
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-                timeout=process_timeout,
-            )
-        except subprocess.TimeoutExpired:
+            result = run_manager(command, report_status, cancel, timeout=process_timeout)
+        except BrowserPreparationCancelled:
+            raise
+        except TimeoutError:
             errors.append(f"{label}超时（{process_timeout} 秒）")
             log.warning("Selenium Manager %s超时", label)
             continue
-
-        stdout = completed.stdout.decode("utf-8", errors="replace").strip()
-        stderr = completed.stderr.decode("utf-8", errors="replace").strip()
-        try:
-            payload = json.loads(stdout) if stdout else {}
-        except ValueError:
-            errors.append(f"{label}返回无效结果：{stderr or stdout or '无输出'}")
-            continue
-
-        for item in payload.get("logs", []):
-            if not isinstance(item, dict):
-                continue
-            message = str(item.get("message") or "").strip()
-            if not message:
-                continue
-            if item.get("level") == "WARN":
-                log.warning("Selenium Manager: %s", message)
-            else:
-                log.debug("Selenium Manager: %s", message)
-
-        result = payload.get("result")
-        if not isinstance(result, dict):
-            result = {}
-        if completed.returncode:
-            message = str(result.get("message") or stderr or stdout or "未知错误")
-            errors.append(f"{label}失败：{message}")
+        except RuntimeError as exc:
+            errors.append(f"{label}失败：{exc}")
             continue
 
         driver_path = Path(str(result.get("driver_path") or ""))
@@ -384,6 +369,15 @@ def is_sniff_finished(
     return any(done_states) if finish_on_any else all(done_states)
 
 
+def _browser_window_open(driver: Any) -> bool:
+    # 用户关掉最后一个窗口后浏览器进程退出，driver 命令会抛出会话失效类异常；
+    # 部分驱动则返回空列表。两种情况都视为已关闭。
+    try:
+        return bool(driver.window_handles)
+    except Exception:
+        return False
+
+
 def start_browser_sniff(
     url_keyword: str | None,
     hint: str,
@@ -400,8 +394,14 @@ def start_browser_sniff(
     initial_url: str = "https://www.bilibili.com/",
     mute_audio: bool = False,
     logger: logging.Logger | None = None,
+    on_preparation_status: Callable[[str], None] | None = None,
+    on_browser_ready: Callable[[], None] | None = None,
+    on_finished: Callable[[], None] | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> threading.Thread:
     logger = logger or logging.getLogger(__name__)
+    cancel_event = cancel_event if cancel_event is not None else threading.Event()
+    report_status = on_preparation_status or (lambda _status: None)
 
     def _do() -> None:
         server = None
@@ -409,9 +409,9 @@ def start_browser_sniff(
         ext_dir = None
         driver = None
         browser_type = None
-        cdp_session = None
         try:
             from selenium import webdriver
+            from selenium.common.exceptions import TimeoutException
 
             need_net = bool(url_keyword and on_network_match)
             need_cookie = on_cookies is not None
@@ -467,6 +467,8 @@ def start_browser_sniff(
 
             browser_errors: list[str] = []
             for browser in browser_try_order(browser_preference):
+                if cancel_event.is_set():
+                    raise BrowserPreparationCancelled()
                 if not find_browser(browser):
                     logger.info("未检测到 %s，跳过", browser)
                     continue
@@ -498,13 +500,21 @@ def start_browser_sniff(
                                 "edge",
                                 browser_binary,
                                 logger=logger,
+                                on_status=report_status,
+                                cancel_event=cancel_event,
                             )
+                            if cancel_event.is_set():
+                                raise BrowserPreparationCancelled()
+                            report_status("驱动已就绪，正在启动 Microsoft Edge…")
                             driver = webdriver.Edge(
                                 options=opts,
                                 service=EdgeService(executable_path=driver_path),
                             )
                         else:
-                            driver = webdriver.Edge(options=opts)
+                            service = prepare_driver(browser, opts, report_status, cancel_event)
+                            if cancel_event.is_set():
+                                raise BrowserPreparationCancelled()
+                            driver = webdriver.Edge(options=opts, service=service)
                         browser_type = "edge"
                     else:
                         write_chrome_extension(
@@ -541,18 +551,33 @@ def start_browser_sniff(
                                 "chrome",
                                 browser_binary,
                                 logger=logger,
+                                on_status=report_status,
+                                cancel_event=cancel_event,
                             )
+                            if cancel_event.is_set():
+                                raise BrowserPreparationCancelled()
+                            report_status("驱动已就绪，正在启动 Google Chrome…")
                             driver = webdriver.Chrome(
                                 options=opts,
                                 service=ChromeService(executable_path=driver_path),
                             )
                         else:
-                            driver = webdriver.Chrome(options=opts)
+                            service = prepare_driver(browser, opts, report_status, cancel_event)
+                            if cancel_event.is_set():
+                                raise BrowserPreparationCancelled()
+                            driver = webdriver.Chrome(options=opts, service=service)
                         browser_type = "chrome"
 
                     break
+                except BrowserPreparationCancelled:
+                    raise
                 except Exception as exc:
                     browser_errors.append(f"{browser_label(browser)}: {exc}")
+                    if driver:
+                        try:
+                            driver.quit()
+                        except Exception:
+                            pass
                     driver = None
                     browser_type = None
                     logger.warning("浏览器 %s 启动失败: %s", browser, exc)
@@ -564,7 +589,18 @@ def start_browser_sniff(
                     f"\n{details}"
                 )
 
-            driver.get(initial_url)
+            if cancel_event.is_set():
+                raise BrowserPreparationCancelled()
+            report_status("正在打开浏览器页面…")
+            driver.set_page_load_timeout(30)
+            try:
+                driver.get(initial_url)
+            except TimeoutException:
+                logger.warning("页面加载超过 30 秒，继续等待；如页面空白请在浏览器中手动刷新")
+            if cancel_event.is_set():
+                raise BrowserPreparationCancelled()
+            if on_browser_ready:
+                on_browser_ready()
             logger.info("%s（浏览器: %s）", hint, browser_label(browser_type or ""))
 
             cookie_done = False
@@ -578,6 +614,11 @@ def start_browser_sniff(
             task_group_attempts = 0
             last_cookie_count = 0
             for _ in range(120):
+                if cancel_event.is_set():
+                    break
+                if not _browser_window_open(driver):
+                    logger.info("浏览器已关闭，结束自动获取")
+                    break
                 if need_cookie and not cookie_done and cookie_captured:
                     current_cookies = cookie_captured[-1]
                     filtered_cookies = select_login_cookies(current_cookies)
@@ -734,8 +775,10 @@ def start_browser_sniff(
                 ):
                     break
 
-                time.sleep(1)
+                cancel_event.wait(1)
 
+        except BrowserPreparationCancelled:
+            logger.info("已取消浏览器准备")
         except ImportError as exc:
             on_error("依赖缺失", f"缺少依赖库，请安装后重试: {exc}\n\n")
         except Exception as exc:
@@ -756,11 +799,6 @@ def start_browser_sniff(
                     server_thread.join(timeout=2)
                 except Exception:
                     pass
-            if cdp_session:
-                try:
-                    cdp_session.close()
-                except Exception:
-                    pass
             if driver:
                 try:
                     driver.quit()
@@ -768,6 +806,8 @@ def start_browser_sniff(
                     pass
             if ext_dir:
                 shutil.rmtree(ext_dir, ignore_errors=True)
+            if on_finished:
+                on_finished()
 
     thread = threading.Thread(target=_do, daemon=True)
     thread.start()

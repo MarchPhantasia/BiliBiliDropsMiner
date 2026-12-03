@@ -12,6 +12,7 @@ from PySide6.QtWidgets import QInputDialog, QMessageBox, QWidget
 
 from bilibili_drops_miner.client_parts.task_discovery import fetch_live_task_groups
 from bilibili_drops_miner.gui_parts.browser_sniffer import start_browser_sniff
+from bilibili_drops_miner.gui_parts.browser_progress import BrowserPreparationDialog
 from bilibili_drops_miner.gui_parts.chrome_companion import (
     chrome_companion_is_available,
     ensure_native_messaging_host_registered,
@@ -23,10 +24,8 @@ from bilibili_drops_miner.utils import extract_bili_live_task_groups
 from bilibili_drops_miner.gui_parts.browser_utils import (
     available_browsers,
     browser_label,
-    browser_try_order,
     detect_default_browser,
     extract_room_id_from_live_url,
-    find_browser,
 )
 
 
@@ -64,30 +63,8 @@ class BrowserActions:
         self._browser_sniff_thread: Any | None = None
         self._task_discovery_lock = threading.Lock()
         self._task_discovery_pending = False
-
-    @staticmethod
-    def find_browser(name: str) -> bool:
-        return find_browser(name)
-
-    @staticmethod
-    def detect_default_browser() -> str | None:
-        return detect_default_browser()
-
-    @staticmethod
-    def available_browsers() -> list[str]:
-        return available_browsers()
-
-    @staticmethod
-    def browser_label(browser: str) -> str:
-        return browser_label(browser)
-
-    @staticmethod
-    def browser_try_order(preferred: str | None) -> tuple[str, ...]:
-        return browser_try_order(preferred)
-
-    @staticmethod
-    def extract_room_id_from_live_url(text: str) -> int | None:
-        return extract_room_id_from_live_url(text)
+        self._browser_cancel: threading.Event | None = None
+        self._preparation_dialog: BrowserPreparationDialog | None = None
 
     def pick_browser(self) -> str | None:
         available = available_browsers()
@@ -205,37 +182,86 @@ class BrowserActions:
         initial_url: str = "https://www.bilibili.com/",
         mute_audio: bool = False,
     ) -> None:
-        active_thread = self._browser_sniff_thread
-        if active_thread is not None and active_thread.is_alive():
-            self._show_warning(
-                "浏览器正在启动",
-                "已有一个自动获取任务正在运行，请等待浏览器打开或错误提示。",
+        if self._browser_cancel is not None:
+            if self._preparation_dialog is not None or self._browser_cancel.is_set():
+                self._show_warning("提示", "自动获取正在执行，请等待本次操作结束。")
+                return
+            # 浏览器已打开后进度对话框（唯一的取消入口）已关闭，而嗅探循环
+            # 最长还会等 2 分钟；不给出口的话用户只能干等。
+            answer = QMessageBox.question(
+                self._parent,
+                "自动获取正在执行",
+                "上一次自动获取仍在等待浏览器中的操作。<br><br>"
+                "是否结束上一次自动获取？结束后请稍候几秒再重试。",
+                QMessageBox.Yes | QMessageBox.No,
             )
+            if answer == QMessageBox.Yes and self._browser_cancel is not None:
+                self._browser_cancel.set()
             return
+        cancel = threading.Event()
+        self._browser_cancel = cancel
+        dialog = BrowserPreparationDialog(self._parent)
+        self._preparation_dialog = dialog
+        dialog.canceled.connect(cancel.set)
+        dialog.show()
+
+        def status(message: str) -> None:
+            self._post_ui_task(update_status, message)
+
+        def update_status(message: str) -> None:
+            if self._preparation_dialog is dialog and not cancel.is_set():
+                dialog.set_status(message)
+
+        def ready() -> None:
+            if self._preparation_dialog is dialog:
+                self._preparation_dialog = None
+                dialog.finish()
+
+        def finished() -> None:
+            ready()
+            if self._browser_cancel is cancel:
+                self._browser_cancel = None
 
         def on_error(title: str, message: str) -> None:
-            self._post_ui_task(self._show_error, title, message)
+            def show_error() -> None:
+                ready()
+                if not cancel.is_set():
+                    self._show_error(title, message)
+            self._post_ui_task(show_error)
 
-        self._logger.info(
-            "正在准备 %s，优先使用本机 WebDriver 缓存",
-            browser_label(browser_preference or ""),
-        )
-        self._browser_sniff_thread = start_browser_sniff(
-            url_keyword,
-            hint,
-            on_error=on_error,
-            on_network_match=on_network_match,
-            on_cookies=on_cookies,
-            on_page_url=on_page_url,
-            on_page_html=on_page_html,
-            on_page_state=on_page_state,
-            on_task_groups=on_task_groups,
-            browser_preference=browser_preference,
-            finish_on_any=finish_on_any,
-            initial_url=initial_url,
-            mute_audio=mute_audio,
-            logger=self._logger,
-        )
+        try:
+            self._browser_sniff_thread = start_browser_sniff(
+                url_keyword,
+                hint,
+                on_error=on_error,
+                on_network_match=on_network_match,
+                on_cookies=on_cookies,
+                on_page_url=on_page_url,
+                on_page_html=on_page_html,
+                browser_preference=browser_preference,
+                finish_on_any=finish_on_any,
+                initial_url=initial_url,
+                mute_audio=mute_audio,
+                on_page_state=on_page_state,
+                on_task_groups=on_task_groups,
+                logger=self._logger,
+                on_preparation_status=status,
+                on_browser_ready=lambda: self._post_ui_task(ready),
+                on_finished=lambda: self._post_ui_task(finished),
+                cancel_event=cancel,
+            )
+        except Exception:
+            finished()
+            raise
+
+    def close(self) -> None:
+        self._chrome_sync_timer.stop()
+        self._chrome_sync_request_id = None
+        if self._browser_cancel is not None:
+            self._browser_cancel.set()
+        if self._preparation_dialog is not None:
+            self._preparation_dialog.finish()
+            self._preparation_dialog = None
 
     def auto_fetch_room_id(self) -> None:
         ok = QMessageBox.question(

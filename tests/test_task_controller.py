@@ -133,6 +133,31 @@ class _CompletedFakeClient(_FakeClient):
 
 
 class TaskControllerTest(unittest.TestCase):
+    def test_observations_keep_request_token_and_report_errors_without_raw_exception(self):
+        from unittest.mock import Mock
+
+        recorder = _Recorder()
+        controller = recorder.build_controller()
+        controller._get_observation_token = lambda: 7
+        controller._on_observation = Mock()
+        with (
+            patch("bilibili_drops_miner.gui_parts.task_controller.threading.Thread", _FakeThread),
+            patch("bilibili_drops_miner.gui_parts.task_controller.BilibiliClient", _FakeClient),
+        ):
+            controller.refresh()
+            controller._get_observation_token = lambda: 8
+            _FakeThread.instances[-1].target()
+        args = controller._on_observation.call_args.args
+        self.assertEqual(args[0], 7)
+        self.assertEqual(args[1][0].task_id, "task-a")
+        with (
+            patch("bilibili_drops_miner.gui_parts.task_controller.threading.Thread", _FakeThread),
+            patch("bilibili_drops_miner.gui_parts.task_controller.BilibiliClient", side_effect=RuntimeError("private")),
+        ):
+            controller.refresh()
+            _FakeThread.instances[-1].target()
+        controller._on_observation.assert_called_with(8, None)
+
     def setUp(self) -> None:
         _FakeThread.instances.clear()
         _CompletedFakeClient.claim_requests.clear()

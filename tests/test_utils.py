@@ -3,7 +3,27 @@ from __future__ import annotations
 import json
 import unittest
 
-from bilibili_drops_miner.utils import extract_bili_live_task_groups
+from bilibili_drops_miner.utils import (
+    extract_bili_live_task_groups,
+    parse_notify_urls,
+    parse_task_ids,
+)
+
+
+class ParseNotifyUrlsTests(unittest.TestCase):
+    def test_keeps_all_query_parameters(self) -> None:
+        raw = "gotify://h/t?priority=8&format=markdown, wxwork://c/1/s/?to=@all&safe=0\nschan://KEY"
+        self.assertEqual(
+            parse_notify_urls(raw),
+            [
+                "gotify://h/t?priority=8&format=markdown",
+                "wxwork://c/1/s/?to=@all&safe=0",
+                "schan://KEY",
+            ],
+        )
+
+    def test_task_id_parsing_still_truncates_at_ampersand(self) -> None:
+        self.assertEqual(parse_task_ids("a,b&csrf=x"), ["a", "b"])
 
 
 def _task_group(task_id: str) -> dict:
@@ -43,6 +63,17 @@ class ExtractBiliLiveTaskGroupsTests(unittest.TestCase):
     def test_malformed_task_lists_are_ignored(self) -> None:
         state = {"EraTasklistPc": [{"tasklist": 123}]}
         self.assertEqual(extract_bili_live_task_groups("window.__initialState = " + json.dumps(state)), [])
+
+    def test_flat_lists_in_direct_children_keep_independent_groups(self) -> None:
+        # Upstream 2c102ef fixes flat task lists; this fork must not collapse
+        # independent lists (possibly different dates) into an active mega-group.
+        page = {"layerTree": {"children": [
+            _component("EraTasklistPc", _task_group("a")),
+            _component("EraTasklistPc", _task_group("b")),
+        ]}}
+        groups = extract_bili_live_task_groups("window.__BILIACT_EVAPAGEDATA__ = " + json.dumps(page))
+        self.assertEqual([g["task_ids"] for g in groups], [["a"], ["b"]])
+        self.assertTrue(all(not g["active"] for g in groups))
 
     def test_extracts_new_eva_layer_tree_and_preserves_groups(self) -> None:
         yesterday_panel = _component(

@@ -17,3 +17,6 @@ config.json
 AGENTS.md
 .DS_Store
 .pet-runs/
+web-data/
+.env
+.upstream-sync-tmp/

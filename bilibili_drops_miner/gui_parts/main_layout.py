@@ -23,6 +23,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from bilibili_drops_miner.config import MAX_THREAD_COUNT
 from bilibili_drops_miner.gui_parts.styles import CARD_STYLE, BUTTON_STYLES
 
 
@@ -44,6 +45,8 @@ class MainWindowCallbacks:
     qr_login_cookie: Callable[..., None] | None = None
     auto_fetch_task_ids_mode1: Callable[..., None] | None = None
     auto_fetch_task_ids_mode2: Callable[..., None] | None = None
+    show_progress_insights: Callable[..., None] | None = None
+    show_about: Callable[..., None] | None = None
 
 
 @dataclass(slots=True)
@@ -65,6 +68,9 @@ class MainWindowWidgets:
     claim_rewards_btn: QPushButton
     auto_claim_rewards_check: QCheckBox
     account_status_label: QLabel
+    progress_insights_label: QLabel
+    start_btn: QPushButton
+    stop_btn: QPushButton
 
 
 def build_main_window_layout(
@@ -80,7 +86,16 @@ def build_main_window_layout(
 
     title = QLabel("Bilibili 直播掉宝助手")
     title.setObjectName("appTitle")
-    root_layout.addWidget(title)
+    title_row = QHBoxLayout()
+    title_row.addWidget(title)
+    title_row.addStretch(1)
+    if callbacks.show_about is not None:
+        about_btn = _make_button("关于", "ghost", callbacks.show_about)
+        about_btn.setStyleSheet(
+            BUTTON_STYLES["ghost"] + "QPushButton{padding:2px 8px;min-height:18px;}"
+        )
+        title_row.addWidget(about_btn)
+    root_layout.addLayout(title_row)
 
     # ---- Config card ----
     config_card = QFrame()
@@ -143,7 +158,7 @@ def build_main_window_layout(
         )
     config_layout.addLayout(form_layout)
 
-    threads_edit = _make_small_edit("1", minimum=1, maximum=128)
+    threads_edit = _make_small_edit("1", minimum=1, maximum=MAX_THREAD_COUNT)
     reconnect_edit = _make_small_edit("8", minimum=1, maximum=3600)
     task_interval_edit = _make_small_edit("30", minimum=10, maximum=86400)
     verbose_check = QCheckBox("详细日志")
@@ -170,8 +185,12 @@ def build_main_window_layout(
 
     btn_row = QHBoxLayout()
     btn_row.setSpacing(8)
-    btn_row.addWidget(_make_button("启动", "primary", callbacks.start))
-    btn_row.addWidget(_make_button("停止", "outline", callbacks.stop))
+    start_btn = _make_button("启动", "primary", callbacks.start)
+    stop_btn = _make_button("停止", "outline", callbacks.stop)
+    stop_btn.setEnabled(False)
+    stop_btn.setCursor(Qt.ArrowCursor)
+    btn_row.addWidget(start_btn)
+    btn_row.addWidget(stop_btn)
     btn_row.addStretch(1)
     btn_row.addWidget(_make_button("加载配置", "secondary", callbacks.load_config))
     btn_row.addWidget(_make_button("保存配置", "secondary", callbacks.save_config))
@@ -199,6 +218,16 @@ def build_main_window_layout(
     account_status_label.setWordWrap(True)
     task_layout.addWidget(account_status_label)
 
+    insight_row = QHBoxLayout()
+    progress_insights_label = QLabel("进度哨兵：启动后观察平台实际进度")
+    progress_insights_label.setTextFormat(Qt.PlainText)
+    progress_insights_label.setWordWrap(True)
+    progress_insights_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+    insight_row.addWidget(progress_insights_label, 1)
+    if callbacks.show_progress_insights is not None:
+        insight_row.addWidget(_make_button("进度诊断", "ghost", callbacks.show_progress_insights))
+    task_layout.addLayout(insight_row)
+
     task_header = QHBoxLayout()
     task_title = QLabel("任务进度")
     task_title.setObjectName("sectionTitle")
@@ -224,7 +253,7 @@ def build_main_window_layout(
     fixed_font.setPointSize(10)
     task_text.setFont(fixed_font)
     task_text.setLineWrapMode(QPlainTextEdit.NoWrap)
-    task_text.setMinimumHeight(96)
+    task_text.setMinimumHeight(56)
     task_text.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
     task_text.setPlainText("点击“手动刷新”查看任务进度")
     task_layout.addWidget(task_text)
@@ -284,6 +313,9 @@ def build_main_window_layout(
         claim_rewards_btn=claim_rewards_btn,
         auto_claim_rewards_check=auto_claim_rewards_check,
         account_status_label=account_status_label,
+        progress_insights_label=progress_insights_label,
+        start_btn=start_btn,
+        stop_btn=stop_btn,
     )
 
 
